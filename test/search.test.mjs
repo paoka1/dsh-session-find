@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { escapeRegExp, findMatches, findOccurrence, makeSnippet } from '../src/core/search.js'
+import { compileSearch, escapeRegExp, findMatches, findOccurrence, makeSnippet } from '../src/core/search.js'
 
 const documents = [
   { id: 'u1', key: 'u1', role: 'user', text: 'Find the fetch call in this file.', seq: 1, time: 10 },
@@ -77,4 +77,51 @@ test('single occurrences share the result matcher rules', () => {
   assert.equal(findOccurrence('one two one', '', 0), undefined)
   assert.equal(findOccurrence('one two one', 'one', -1), undefined)
   assert.deepEqual(findOccurrence('one one', 'one', 0, { caseSensitive: true }), { offset: 0, length: 3 })
+})
+
+test('compileSearch returns a null pattern for empty queries and reports invalid regexes', () => {
+  assert.deepEqual(compileSearch(''), { ok: true, pattern: null })
+  const invalid = compileSearch('[', { regex: true })
+  assert.equal(invalid.ok, false)
+  assert.equal(typeof invalid.error, 'string')
+  assert.equal(invalid.error.length > 0, true)
+  assert.throws(() => findMatches(documents, '[', { regex: true }), SyntaxError)
+  assert.equal(findMatches([{ id: 'lit', key: 'lit', text: 'a[b' }], '[', { regex: false }).length, 1)
+})
+
+test('regex mode finds non-overlapping matches and respects case sensitivity', () => {
+  const caseInsensitive = findMatches(documents, 'FETCH(?:ES)?', { regex: true })
+  assert.deepEqual(caseInsensitive.map(match => [match.key, match.offset]), [['u1', 9], ['a1', 4], ['a1', 15]])
+  assert.equal(findMatches(documents, 'FETCH(?:ES)?', { regex: true, caseSensitive: true }).length, 0)
+  const text = 'fetch fetch fetch'
+  assert.equal(findMatches([{ id: 'r', key: 'r', text }], 'fetch', { regex: true }).length, 3)
+})
+
+test('whole-word matching rejects larger words and handles Unicode letters', () => {
+  const text = 'fetch fetches prefetch fetch.'
+  const matches = findMatches([{ id: 'w', key: 'w', text }], 'fetch', { wholeWord: true })
+  assert.deepEqual(matches.map(match => match.offset), [0, 23])
+  assert.equal(matches.every(match => match.snippet.match === 'fetch'), true)
+
+  const unicode = findMatches([{ id: 'u', key: 'u', text: 'café cafés café.' }], 'café', { wholeWord: true })
+  assert.deepEqual(unicode.map(match => match.offset), [0, 11])
+})
+
+test('whole-word matching composes with regex groups', () => {
+  const text = 'fetch fetches prefetch fetch.'
+  const matches = findMatches([{ id: 'wr', key: 'wr', text }], 'fetch(?:es)?', { regex: true, wholeWord: true })
+  assert.deepEqual(matches.map(match => match.offset), [0, 6, 23])
+  assert.deepEqual(matches.map(match => match.snippet.match), ['fetch', 'fetches', 'fetch'])
+})
+
+test('regular expressions that only produce empty matches add no results', () => {
+  assert.deepEqual(findMatches([{ id: 'z', key: 'z', text: 'bbb' }], 'a*', { regex: true }), [])
+  assert.equal(findMatches([{ id: 'a', key: 'a', text: 'aaa' }], 'a*', { regex: true }).length, 1)
+  assert.equal(findMatches([{ id: 'a', key: 'a', text: 'aaa' }], 'a*', { regex: true })[0].length, 3)
+})
+
+test('occurrence lookup applies regex and whole-word options', () => {
+  assert.deepEqual(findOccurrence('fetch fetches fetch', 'fetch', 1, { wholeWord: true }), { offset: 14, length: 5 })
+  assert.deepEqual(findOccurrence('a1 b22', '\\d+', 1, { regex: true }), { offset: 4, length: 2 })
+  assert.equal(findOccurrence('anything', '[', 0, { regex: true }), undefined)
 })

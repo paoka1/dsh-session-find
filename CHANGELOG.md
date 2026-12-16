@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-16
+
+### Added
+
+- Three VS Code-style option toggles between the query input and the result counter: `Aa` Match case, `ab` Match whole word, and `.*` Use regular expression. Options combine and apply immediately.
+- An inline, accessible error state for an invalid regular expression, with the regex button tinted as invalid.
+- Unicode-aware whole-word matching and regex matching over loaded message text, including combination with case sensitivity.
+- `compileSearch` for explicit validation and compiled-pattern reuse.
+
+### Changed
+
+- The result counter's accessible name now includes the current match position or state, and the option button group is labeled for assistive technology.
+- Tests now cover regex validation, empty matches, case-sensitive regex, whole-word Unicode boundaries, whole-word regex groups, and option-aware occurrence lookup.
+- Plugin display descriptions mention the new search options.
+
+### Fixed
+
+- Narrow find panels wrap the option controls and counter onto a second row so the query input keeps a usable width.
+- An invalid regular expression marks the query field as invalid, associates it with the error message, and exposes the compiler reason as a tooltip.
+
 ## [0.1.1] - 2026-12-16
 
 ### Changed

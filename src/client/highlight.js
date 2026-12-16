@@ -44,10 +44,11 @@ export function highlightStyle(name) {
  * @param root - rendered Chat node element for the selected match.
  * @param query - the current query.
  * @param occurrence - zero-based occurrence ordinal within the extracted document.
+ * @param options - active matching options (case, whole-word, regex).
  * @param name - highlight registry name owned by one find bar.
  * @returns whether a range was produced and registered.
  */
-export function highlightOccurrence(root, query, occurrence, name) {
+export function highlightOccurrence(root, query, occurrence, options, name) {
   if (!supportsHighlights() || root === null || root === undefined) return false
   const segments = []
   let text = ''
@@ -65,7 +66,7 @@ export function highlightOccurrence(root, query, occurrence, name) {
   }
   if (text.length === 0) return false
 
-  const range = findOccurrence(text, query, occurrence) ?? findOccurrence(text, query, 0)
+  const range = findOccurrence(text, query, occurrence, options) ?? findOccurrence(text, query, 0, options)
   if (range === undefined) return false
   const start = range.offset
   const end = range.offset + range.length

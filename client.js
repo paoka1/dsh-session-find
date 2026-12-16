@@ -149,14 +149,29 @@ function makeSnippet(text, offset, length) {
 }
 
 /**
- * Compile one literal query into the non-overlapping scan pattern used by both
- * the result builder and the DOM highlighter.
- * @param query - non-empty literal query.
+ * Compile one query into the global pattern used by the result builder and the
+ * DOM highlighter.
+ *
+ * Options are independent toggles:
+ * - `regex` treats the query as a regular expression instead of literal text;
+ * - `caseSensitive` drops the Unicode-aware `i` flag;
+ * - `wholeWord` requires non-word characters on both sides of the match.
+ *
+ * @param query - query text; an empty query compiles to a null pattern.
  * @param options - optional matching behavior.
- * @returns a global regular expression over the original string offsets.
+ * @returns a global pattern or a human-readable compile error.
  */
-function literalPattern(query, options) {
-  return new RegExp(escapeRegExp(query), options.caseSensitive === true ? 'gu' : 'giu')
+function compileSearch(query, options = {}) {
+  if (typeof query !== 'string' || query.length === 0) return { ok: true, pattern: null }
+  const base = options.regex === true ? query : escapeRegExp(query)
+  const source = options.wholeWord === true
+    ? `(?<![\\p{L}\\p{N}_])(?:${base})(?![\\p{L}\\p{N}_])`
+    : base
+  try {
+    return { ok: true, pattern: new RegExp(source, options.caseSensitive === true ? 'gu' : 'giu') }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 /**
@@ -166,7 +181,7 @@ function literalPattern(query, options) {
  * nodes, so this helper shares the result builder's exact matching rules.
  *
  * @param text - text to scan.
- * @param query - literal text to locate.
+ * @param query - query text to locate.
  * @param occurrence - zero-based occurrence ordinal.
  * @param options - optional matching behavior.
  * @returns the match range, or undefined when that occurrence does not exist.
@@ -174,7 +189,9 @@ function literalPattern(query, options) {
 function findOccurrence(text, query, occurrence = 0, options = {}) {
   if (typeof text !== 'string' || typeof query !== 'string' || query.length === 0) return undefined
   if (!Number.isInteger(occurrence) || occurrence < 0) return undefined
-  const pattern = literalPattern(query, options)
+  const compiled = compileSearch(query, options)
+  if (!compiled.ok || compiled.pattern === null) return undefined
+  const pattern = compiled.pattern
   let index = 0
   for (const found of text.matchAll(pattern)) {
     if (found.index === undefined || found[0].length === 0) continue
@@ -185,20 +202,24 @@ function findOccurrence(text, query, occurrence = 0, options = {}) {
 }
 
 /**
- * Find every non-overlapping literal occurrence in the supplied documents.
+ * Find every non-overlapping occurrence in the supplied documents.
  *
- * Matching is case-insensitive by default. Future advanced modes (regular
- * expressions, whole words, and channel filters) extend this function's
- * options instead of forking the result shape or the UI.
+ * Matching is case-insensitive literal text by default. The `regex`,
+ * `caseSensitive`, and `wholeWord` options mirror DSH's find controls. A
+ * regular expression that matches an empty string contributes no result.
  *
  * @param documents - searchable documents in display order.
- * @param query - literal text to locate.
+ * @param query - query text to locate.
  * @param options - optional matching behavior.
  * @returns match records in document, then offset order.
+ * @throws {SyntaxError} when `regex` is enabled and the pattern does not compile.
  */
 function findMatches(documents, query, options = {}) {
   if (!Array.isArray(documents) || typeof query !== 'string' || query.length === 0) return []
-  const pattern = literalPattern(query, options)
+  const compiled = compileSearch(query, options)
+  if (!compiled.ok) throw new SyntaxError(compiled.error)
+  const pattern = compiled.pattern
+  if (pattern === null) return []
   const matches = []
 
   for (const document of documents) {
@@ -228,7 +249,7 @@ function findMatches(documents, query, options = {}) {
 
   return matches
 }
-  return { SNIPPET_BEFORE, SNIPPET_AFTER, escapeRegExp, makeSnippet, findOccurrence, findMatches }
+  return { SNIPPET_BEFORE, SNIPPET_AFTER, escapeRegExp, makeSnippet, compileSearch, findOccurrence, findMatches }
 })()
 const __m2 = (() => {
   const { findOccurrence } = __m1;
@@ -277,10 +298,11 @@ function highlightStyle(name) {
  * @param root - rendered Chat node element for the selected match.
  * @param query - the current query.
  * @param occurrence - zero-based occurrence ordinal within the extracted document.
+ * @param options - active matching options (case, whole-word, regex).
  * @param name - highlight registry name owned by one find bar.
  * @returns whether a range was produced and registered.
  */
-function highlightOccurrence(root, query, occurrence, name) {
+function highlightOccurrence(root, query, occurrence, options, name) {
   if (!supportsHighlights() || root === null || root === undefined) return false
   const segments = []
   let text = ''
@@ -298,7 +320,7 @@ function highlightOccurrence(root, query, occurrence, name) {
   }
   if (text.length === 0) return false
 
-  const range = findOccurrence(text, query, occurrence) ?? findOccurrence(text, query, 0)
+  const range = findOccurrence(text, query, occurrence, options) ?? findOccurrence(text, query, 0, options)
   if (range === undefined) return false
   const start = range.offset
   const end = range.offset + range.length
@@ -388,6 +410,7 @@ const FIND_STYLES = `
   flex-direction: column;
   box-sizing: border-box;
   width: min(420px, calc(100vw - 16px));
+  container-type: inline-size;
   overflow: hidden;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 14px;
@@ -434,6 +457,80 @@ const FIND_STYLES = `
   flex: none;
   min-width: 44px;
   height: 28px;
+}
+
+.dsf-options {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+}
+
+.dsf-option-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  font: inherit;
+}
+
+.dsf-option-button:focus-visible {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 0;
+}
+
+@media (hover: hover) {
+  .dsf-option-button:hover {
+    color: var(--dsw-alias-label-primary);
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.dsf-option-button[aria-pressed='true'] {
+  color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent);
+}
+
+@media (hover: hover) {
+  .dsf-option-button[aria-pressed='true']:hover {
+    background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
+  }
+}
+
+.dsf-option-button[data-invalid='true'],
+.dsf-option-button[data-invalid='true']:hover {
+  color: var(--dsw-alias-state-error-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
+}
+
+.dsf-option-glyph {
+  display: inline-block;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  pointer-events: none;
+}
+
+.dsf-option-word {
+  text-decoration-line: underline;
+  text-decoration-thickness: 1.3px;
+  text-underline-offset: 2px;
+}
+
+.dsf-option-regex {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  letter-spacing: -0.08em;
 }
 
 .dsf-results-toggle {
@@ -542,6 +639,10 @@ const FIND_STYLES = `
   line-height: 17px;
 }
 
+.dsf-notice-error {
+  color: var(--dsw-alias-state-error-primary);
+}
+
 .dsf-sr-only {
   position: absolute;
   width: 1px;
@@ -639,6 +740,17 @@ const FIND_STYLES = `
   font-size: 11px;
   line-height: 16px;
 }
+
+@container (max-width: 380px) {
+  .dsf-search-row {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .dsf-input {
+    flex: 1 1 100%;
+  }
+}
 `
   return { FIND_STYLES }
 })()
@@ -646,7 +758,7 @@ const __m4 = (() => {
   const React = __reactDefault;
   const { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = __react;
   const { extractSearchDocuments } = __m0;
-  const { findMatches } = __m1;
+  const { compileSearch, findMatches } = __m1;
   const { clearHighlight, findChatNodeElement, highlightOccurrence, highlightStyle } = __m2;
   const { FIND_STYLES } = __m3;
 /**
@@ -755,6 +867,33 @@ function CloseIcon() {
   )
 }
 
+function OptionGlyph({ kind }) {
+  const glyph = kind === 'caseSensitive' ? 'Aa' : kind === 'wholeWord' ? 'ab' : '.*'
+  const className = kind === 'caseSensitive'
+    ? 'dsf-option-glyph'
+    : kind === 'wholeWord'
+      ? 'dsf-option-glyph dsf-option-word'
+      : 'dsf-option-glyph dsf-option-regex'
+  return h('span', { className, 'aria-hidden': 'true' }, glyph)
+}
+
+function OptionToggle({ label, pressed, invalid, onClick, children }) {
+  return h(
+    'button',
+    {
+      type: 'button',
+      className: 'dsf-option-button',
+      'aria-label': label,
+      'aria-pressed': pressed,
+      'data-invalid': invalid ? 'true' : undefined,
+      title: label,
+      onMouseDown: event => { event.preventDefault() },
+      onClick,
+    },
+    children,
+  )
+}
+
 /**
  * Header trigger and its portaled find panel.
  * @param props - Session slot props, localized translate seat, and this entry's host store.
@@ -773,6 +912,9 @@ function FindTrigger(props) {
   const failed = useSession(snapshot => snapshot.openState === 'error')
   const documents = useMemo(() => extractSearchDocuments(chat), [chat])
   const [query, setQuery] = useState('')
+  const [caseSensitive, setCaseSensitive] = useState(false)
+  const [wholeWord, setWholeWord] = useState(false)
+  const [regex, setRegex] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const [jumpFailed, setJumpFailed] = useState(false)
   const [resultsOpen, setResultsOpen] = useState(false)
@@ -785,7 +927,15 @@ function FindTrigger(props) {
   const lastOpenRequestRef = useRef(-1)
   const previousFocusRef = useRef(null)
   const wasOpenRef = useRef(false)
-  const matches = useMemo(() => findMatches(documents, query), [documents, query])
+  const searchOptions = useMemo(() => ({ caseSensitive, wholeWord, regex }), [caseSensitive, wholeWord, regex])
+  const search = useMemo(() => {
+    if (query.length === 0) return { matches: [], error: null }
+    const compiled = compileSearch(query, searchOptions)
+    if (!compiled.ok) return { matches: [], error: compiled.error }
+    return { matches: findMatches(documents, query, searchOptions), error: null }
+  }, [documents, query, searchOptions])
+  const matches = search.matches
+  const searchError = search.error
   const safeIndex = matches.length === 0 ? 0 : Math.min(activeIndex, matches.length - 1)
   const closeHost = useCallback(() => { host.close() }, [host])
   const position = usePanelPosition(open, triggerRef, closeHost)
@@ -793,14 +943,17 @@ function FindTrigger(props) {
   const highlightName = `dsf-${rawId.replace(/[^A-Za-z0-9_-]/g, '')}`
   const panelId = `${highlightName}-panel`
   const resultsId = `${highlightName}-results`
+  const errorNoticeId = `${highlightName}-error`
   const queryRef = useRef(query)
   const matchesRef = useRef(matches)
   const activeIndexRef = useRef(safeIndex)
+  const optionsRef = useRef(searchOptions)
 
   useEffect(() => {
     queryRef.current = query
     matchesRef.current = matches
     activeIndexRef.current = safeIndex
+    optionsRef.current = searchOptions
   })
 
   useEffect(() => {
@@ -838,7 +991,7 @@ function FindTrigger(props) {
     const reduceMotion = typeof window.matchMedia === 'function'
       && window.matchMedia('(prefers-reduced-motion: reduce)').matches
     target.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
-    highlightOccurrence(target, forQuery, match.occurrence, highlightName)
+    highlightOccurrence(target, forQuery, match.occurrence, optionsRef.current, highlightName)
     return true
   }, [highlightName, sessionId])
 
@@ -890,6 +1043,17 @@ function FindTrigger(props) {
     clearHighlight(highlightName)
     scheduleLiveJump(next)
   }, [highlightName, scheduleLiveJump])
+
+  const toggleOption = (option) => {
+    if (option === 'caseSensitive') setCaseSensitive(value => !value)
+    else if (option === 'wholeWord') setWholeWord(value => !value)
+    else setRegex(value => !value)
+    activeIndexRef.current = 0
+    setActiveIndex(0)
+    setJumpFailed(false)
+    clearHighlight(highlightName)
+    scheduleLiveJump(queryRef.current)
+  }
 
   const close = useCallback(() => {
     const active = document.activeElement
@@ -972,7 +1136,7 @@ function FindTrigger(props) {
     const listRect = list.getBoundingClientRect()
     if (rowRect.top < listRect.top) list.scrollTop += rowRect.top - listRect.top
     else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom
-  }, [open, position, query, resultsOpen, safeIndex, matches.length])
+  }, [open, position, query, resultsOpen, safeIndex, searchOptions, matches.length])
 
   const onInputKeyDown = (event) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -1008,22 +1172,29 @@ function FindTrigger(props) {
     scheduleLiveJump(event.currentTarget.value)
   }
 
+  const invalidRegex = searchError !== null
   const countText = query.length === 0
     ? ''
-    : loading && documents.length === 0
-      ? t('find.searching')
-      : matches.length === 0
-        ? t('find.noMatches')
-        : `${safeIndex + 1}/${matches.length}`
+    : invalidRegex
+      ? t('find.invalidRegexShort')
+      : loading && documents.length === 0
+        ? t('find.searching')
+        : matches.length === 0
+          ? t('find.noMatches')
+          : `${safeIndex + 1}/${matches.length}`
   const countAria = query.length === 0
     ? ''
-    : loading && documents.length === 0
-      ? t('find.searching')
-      : matches.length === 0
-        ? t('find.noMatches')
-        : t('find.position', { current: safeIndex + 1, total: matches.length })
+    : invalidRegex
+      ? t('find.invalidRegex')
+      : loading && documents.length === 0
+        ? t('find.searching')
+        : matches.length === 0
+          ? t('find.noMatches')
+          : t('find.position', { current: safeIndex + 1, total: matches.length })
   let emptyMessage = null
-  if (failed && documents.length === 0) {
+  if (invalidRegex) {
+    emptyMessage = t('results.invalidRegex')
+  } else if (failed && documents.length === 0) {
     emptyMessage = t('results.error')
   } else if (loading && documents.length === 0) {
     emptyMessage = t('results.loading')
@@ -1034,8 +1205,11 @@ function FindTrigger(props) {
   }
   const scopeText = [t('scope.current'), ...(hasMore ? [t('scope.loaded')] : []), t('scope.channels')].join(' · ')
   const showResults = resultsOpen && query.length > 0
-  const loadNotice = failed && documents.length === 0 && !showResults ? t('results.error') : null
-  const notice = jumpFailed ? t('jump.unavailable') : loadNotice
+  const searchNotice = invalidRegex && !showResults ? t('find.invalidRegex') : null
+  const loadNotice = !invalidRegex && failed && documents.length === 0 && !showResults ? t('results.error') : null
+  const errorNotice = searchNotice ?? loadNotice
+  const notice = errorNotice ?? (jumpFailed && !invalidRegex ? t('jump.unavailable') : null)
+  const noticeIsError = errorNotice !== null
   const resultsButtonLabel = resultsOpen
     ? t('results.hide', { count: countAria })
     : t('results.show', { count: countAria })
@@ -1069,6 +1243,8 @@ function FindTrigger(props) {
             placeholder: t('input.placeholder'),
             'aria-label': t('input.label'),
             'aria-controls': showResults ? resultsId : undefined,
+            'aria-invalid': invalidRegex ? 'true' : undefined,
+            'aria-describedby': invalidRegex ? errorNoticeId : undefined,
             autoComplete: 'off',
             autoCorrect: 'off',
             autoCapitalize: 'none',
@@ -1078,6 +1254,38 @@ function FindTrigger(props) {
             onCompositionStart,
             onCompositionEnd,
           }),
+          h(
+            'div',
+            { className: 'dsf-options', role: 'group', 'aria-label': t('options.label') },
+            h(
+              OptionToggle,
+              {
+                label: t('option.caseSensitive'),
+                pressed: caseSensitive,
+                onClick: () => { toggleOption('caseSensitive') },
+              },
+              h(OptionGlyph, { kind: 'caseSensitive' }),
+            ),
+            h(
+              OptionToggle,
+              {
+                label: t('option.wholeWord'),
+                pressed: wholeWord,
+                onClick: () => { toggleOption('wholeWord') },
+              },
+              h(OptionGlyph, { kind: 'wholeWord' }),
+            ),
+            h(
+              OptionToggle,
+              {
+                label: t('option.regex'),
+                pressed: regex,
+                invalid: invalidRegex,
+                onClick: () => { toggleOption('regex') },
+              },
+              h(OptionGlyph, { kind: 'regex' }),
+            ),
+          ),
           query.length === 0
             ? h('span', { className: 'dsf-count-placeholder', 'aria-hidden': 'true' })
             : h(
@@ -1135,14 +1343,32 @@ function FindTrigger(props) {
           ),
         ),
         notice !== null
-          ? h('div', { className: 'dsf-notice', role: 'status' }, notice)
+          ? h(
+            'div',
+            {
+              id: invalidRegex ? errorNoticeId : undefined,
+              className: noticeIsError ? 'dsf-notice dsf-notice-error' : 'dsf-notice',
+              role: noticeIsError ? 'alert' : 'status',
+              title: invalidRegex && searchError !== null ? searchError : undefined,
+            },
+            notice,
+          )
           : null,
         showResults
           ? h(
             'div',
             { id: resultsId, ref: listRef, className: 'dsf-results' },
             emptyMessage !== null
-              ? h('div', { className: 'dsf-empty', role: 'status' }, emptyMessage)
+              ? h(
+                'div',
+                {
+                  id: invalidRegex ? errorNoticeId : undefined,
+                  className: 'dsf-empty',
+                  role: invalidRegex ? 'alert' : 'status',
+                  title: invalidRegex && searchError !== null ? searchError : undefined,
+                },
+                emptyMessage,
+              )
               : h(
                 'ul',
                 { className: 'dsf-list', 'aria-label': t('results.label') },
@@ -1296,11 +1522,17 @@ const en = {
   'panel.label': 'Find in this conversation',
   'input.label': 'Search this conversation',
   'input.placeholder': 'Search this conversation',
+  'options.label': 'Search options',
+  'option.caseSensitive': 'Match case',
+  'option.wholeWord': 'Match whole word',
+  'option.regex': 'Use regular expression',
   'find.previous': 'Previous match',
   'find.next': 'Next match',
   'find.close': 'Close find',
   'find.noMatches': 'No matches',
   'find.searching': 'Searching…',
+  'find.invalidRegex': 'Invalid regular expression',
+  'find.invalidRegexShort': 'Invalid regex',
   'find.position': 'Match {current} of {total}',
   'role.user': 'You',
   'role.assistant': 'Assistant',
@@ -1311,6 +1543,7 @@ const en = {
   'results.emptyConversation': 'No searchable message text in this conversation yet. Reasoning and tool content are not included.',
   'results.loading': 'Loading conversation…',
   'results.error': 'This conversation could not be loaded.',
+  'results.invalidRegex': 'Invalid regular expression. Fix the pattern to see results.',
   'jump.unavailable': "This message isn't visible in the current view. Switch to Chat or expand its process group.",
   'scope.current': 'Current conversation',
   'scope.loaded': 'Loaded history only',
@@ -1324,11 +1557,17 @@ const zh = {
   'panel.label': '在当前会话中查找',
   'input.label': '搜索当前会话',
   'input.placeholder': '搜索当前会话',
+  'options.label': '搜索选项',
+  'option.caseSensitive': '区分大小写',
+  'option.wholeWord': '全字匹配',
+  'option.regex': '使用正则表达式',
   'find.previous': '上一个匹配',
   'find.next': '下一个匹配',
   'find.close': '关闭查找',
   'find.noMatches': '无匹配',
   'find.searching': '搜索中…',
+  'find.invalidRegex': '正则表达式无效',
+  'find.invalidRegexShort': '正则无效',
   'find.position': '第 {current} 个匹配，共 {total} 个',
   'role.user': '你',
   'role.assistant': '助手',
@@ -1339,6 +1578,7 @@ const zh = {
   'results.emptyConversation': '当前会话还没有可搜索的消息正文。思维链和工具内容不在搜索范围内。',
   'results.loading': '正在加载会话…',
   'results.error': '无法加载当前会话。',
+  'results.invalidRegex': '正则表达式无效，请修正后查看结果。',
   'jump.unavailable': '当前视图看不到这条消息。请切换到 Chat，或展开它所在的过程分组。',
   'scope.current': '当前会话',
   'scope.loaded': '仅已加载的历史',

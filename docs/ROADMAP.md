@@ -16,20 +16,22 @@ The roadmap separates the current-session find bar from Host-backed global searc
 
 Known limits are listed in the [README](../README.md#scope-and-limitations).
 
-## v0.2 — Advanced current-session search
+## v0.2 — Advanced current-session search (in progress)
 
 Goal: let users search beyond main prose and express more precise queries without changing the core find-bar workflow.
 
+The three match-option toggles (case, whole word, and regular expression) shipped in package `0.2.0`; channel filters and history/navigation work remain open.
+
 ### Search options
 
-- [ ] Regular-expression mode with live validation and a clear error state.
-- [ ] Case-sensitive and whole-word toggles.
+- [x] Regular-expression mode with live validation and a clear error state.
+- [x] Case-sensitive and whole-word toggles.
 - [ ] Optional filters for:
   - reasoning / chain-of-thought text;
   - tool names, call arguments, and tool results;
   - system/context injections, if product policy allows showing them.
 - [ ] A clear channel indicator in results so a match never appears in an unexpected kind of content.
-- [ ] Option state that survives closing and reopening the find bar, without writing query text to disk.
+- [x] Option state that survives closing and reopening the find bar, without writing query text to disk.
 
 ### Navigation
 
@@ -39,8 +41,9 @@ Goal: let users search beyond main prose and express more precise queries withou
 
 ### Engineering
 
-- [ ] Unit tests for regex flags, validation, whole-word behavior, and new channel extraction.
-- [ ] Keep the pure matcher free of DOM and React so it can be reused by global search.
+- [x] Unit tests for regex flags, validation, and whole-word behavior.
+- [ ] Unit tests for new channel extraction once those filters exist.
+- [x] Keep the pure matcher free of DOM and React so it can be reused by global search.
 - [ ] Manually verify each new option in light/dark themes and both locales.
 
 ## v0.3 — Global conversation search

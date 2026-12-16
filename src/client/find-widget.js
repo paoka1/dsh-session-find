@@ -9,7 +9,7 @@
  */
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { extractSearchDocuments } from '../core/documents.js'
-import { findMatches } from '../core/search.js'
+import { compileSearch, findMatches } from '../core/search.js'
 import { clearHighlight, findChatNodeElement, highlightOccurrence, highlightStyle } from './highlight.js'
 import { FIND_STYLES } from './styles.js'
 
@@ -109,6 +109,33 @@ function CloseIcon() {
   )
 }
 
+function OptionGlyph({ kind }) {
+  const glyph = kind === 'caseSensitive' ? 'Aa' : kind === 'wholeWord' ? 'ab' : '.*'
+  const className = kind === 'caseSensitive'
+    ? 'dsf-option-glyph'
+    : kind === 'wholeWord'
+      ? 'dsf-option-glyph dsf-option-word'
+      : 'dsf-option-glyph dsf-option-regex'
+  return h('span', { className, 'aria-hidden': 'true' }, glyph)
+}
+
+function OptionToggle({ label, pressed, invalid, onClick, children }) {
+  return h(
+    'button',
+    {
+      type: 'button',
+      className: 'dsf-option-button',
+      'aria-label': label,
+      'aria-pressed': pressed,
+      'data-invalid': invalid ? 'true' : undefined,
+      title: label,
+      onMouseDown: event => { event.preventDefault() },
+      onClick,
+    },
+    children,
+  )
+}
+
 /**
  * Header trigger and its portaled find panel.
  * @param props - Session slot props, localized translate seat, and this entry's host store.
@@ -127,6 +154,9 @@ export function FindTrigger(props) {
   const failed = useSession(snapshot => snapshot.openState === 'error')
   const documents = useMemo(() => extractSearchDocuments(chat), [chat])
   const [query, setQuery] = useState('')
+  const [caseSensitive, setCaseSensitive] = useState(false)
+  const [wholeWord, setWholeWord] = useState(false)
+  const [regex, setRegex] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const [jumpFailed, setJumpFailed] = useState(false)
   const [resultsOpen, setResultsOpen] = useState(false)
@@ -139,7 +169,15 @@ export function FindTrigger(props) {
   const lastOpenRequestRef = useRef(-1)
   const previousFocusRef = useRef(null)
   const wasOpenRef = useRef(false)
-  const matches = useMemo(() => findMatches(documents, query), [documents, query])
+  const searchOptions = useMemo(() => ({ caseSensitive, wholeWord, regex }), [caseSensitive, wholeWord, regex])
+  const search = useMemo(() => {
+    if (query.length === 0) return { matches: [], error: null }
+    const compiled = compileSearch(query, searchOptions)
+    if (!compiled.ok) return { matches: [], error: compiled.error }
+    return { matches: findMatches(documents, query, searchOptions), error: null }
+  }, [documents, query, searchOptions])
+  const matches = search.matches
+  const searchError = search.error
   const safeIndex = matches.length === 0 ? 0 : Math.min(activeIndex, matches.length - 1)
   const closeHost = useCallback(() => { host.close() }, [host])
   const position = usePanelPosition(open, triggerRef, closeHost)
@@ -147,14 +185,17 @@ export function FindTrigger(props) {
   const highlightName = `dsf-${rawId.replace(/[^A-Za-z0-9_-]/g, '')}`
   const panelId = `${highlightName}-panel`
   const resultsId = `${highlightName}-results`
+  const errorNoticeId = `${highlightName}-error`
   const queryRef = useRef(query)
   const matchesRef = useRef(matches)
   const activeIndexRef = useRef(safeIndex)
+  const optionsRef = useRef(searchOptions)
 
   useEffect(() => {
     queryRef.current = query
     matchesRef.current = matches
     activeIndexRef.current = safeIndex
+    optionsRef.current = searchOptions
   })
 
   useEffect(() => {
@@ -192,7 +233,7 @@ export function FindTrigger(props) {
     const reduceMotion = typeof window.matchMedia === 'function'
       && window.matchMedia('(prefers-reduced-motion: reduce)').matches
     target.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
-    highlightOccurrence(target, forQuery, match.occurrence, highlightName)
+    highlightOccurrence(target, forQuery, match.occurrence, optionsRef.current, highlightName)
     return true
   }, [highlightName, sessionId])
 
@@ -244,6 +285,17 @@ export function FindTrigger(props) {
     clearHighlight(highlightName)
     scheduleLiveJump(next)
   }, [highlightName, scheduleLiveJump])
+
+  const toggleOption = (option) => {
+    if (option === 'caseSensitive') setCaseSensitive(value => !value)
+    else if (option === 'wholeWord') setWholeWord(value => !value)
+    else setRegex(value => !value)
+    activeIndexRef.current = 0
+    setActiveIndex(0)
+    setJumpFailed(false)
+    clearHighlight(highlightName)
+    scheduleLiveJump(queryRef.current)
+  }
 
   const close = useCallback(() => {
     const active = document.activeElement
@@ -326,7 +378,7 @@ export function FindTrigger(props) {
     const listRect = list.getBoundingClientRect()
     if (rowRect.top < listRect.top) list.scrollTop += rowRect.top - listRect.top
     else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom
-  }, [open, position, query, resultsOpen, safeIndex, matches.length])
+  }, [open, position, query, resultsOpen, safeIndex, searchOptions, matches.length])
 
   const onInputKeyDown = (event) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -362,22 +414,29 @@ export function FindTrigger(props) {
     scheduleLiveJump(event.currentTarget.value)
   }
 
+  const invalidRegex = searchError !== null
   const countText = query.length === 0
     ? ''
-    : loading && documents.length === 0
-      ? t('find.searching')
-      : matches.length === 0
-        ? t('find.noMatches')
-        : `${safeIndex + 1}/${matches.length}`
+    : invalidRegex
+      ? t('find.invalidRegexShort')
+      : loading && documents.length === 0
+        ? t('find.searching')
+        : matches.length === 0
+          ? t('find.noMatches')
+          : `${safeIndex + 1}/${matches.length}`
   const countAria = query.length === 0
     ? ''
-    : loading && documents.length === 0
-      ? t('find.searching')
-      : matches.length === 0
-        ? t('find.noMatches')
-        : t('find.position', { current: safeIndex + 1, total: matches.length })
+    : invalidRegex
+      ? t('find.invalidRegex')
+      : loading && documents.length === 0
+        ? t('find.searching')
+        : matches.length === 0
+          ? t('find.noMatches')
+          : t('find.position', { current: safeIndex + 1, total: matches.length })
   let emptyMessage = null
-  if (failed && documents.length === 0) {
+  if (invalidRegex) {
+    emptyMessage = t('results.invalidRegex')
+  } else if (failed && documents.length === 0) {
     emptyMessage = t('results.error')
   } else if (loading && documents.length === 0) {
     emptyMessage = t('results.loading')
@@ -388,8 +447,11 @@ export function FindTrigger(props) {
   }
   const scopeText = [t('scope.current'), ...(hasMore ? [t('scope.loaded')] : []), t('scope.channels')].join(' · ')
   const showResults = resultsOpen && query.length > 0
-  const loadNotice = failed && documents.length === 0 && !showResults ? t('results.error') : null
-  const notice = jumpFailed ? t('jump.unavailable') : loadNotice
+  const searchNotice = invalidRegex && !showResults ? t('find.invalidRegex') : null
+  const loadNotice = !invalidRegex && failed && documents.length === 0 && !showResults ? t('results.error') : null
+  const errorNotice = searchNotice ?? loadNotice
+  const notice = errorNotice ?? (jumpFailed && !invalidRegex ? t('jump.unavailable') : null)
+  const noticeIsError = errorNotice !== null
   const resultsButtonLabel = resultsOpen
     ? t('results.hide', { count: countAria })
     : t('results.show', { count: countAria })
@@ -423,6 +485,8 @@ export function FindTrigger(props) {
             placeholder: t('input.placeholder'),
             'aria-label': t('input.label'),
             'aria-controls': showResults ? resultsId : undefined,
+            'aria-invalid': invalidRegex ? 'true' : undefined,
+            'aria-describedby': invalidRegex ? errorNoticeId : undefined,
             autoComplete: 'off',
             autoCorrect: 'off',
             autoCapitalize: 'none',
@@ -432,6 +496,38 @@ export function FindTrigger(props) {
             onCompositionStart,
             onCompositionEnd,
           }),
+          h(
+            'div',
+            { className: 'dsf-options', role: 'group', 'aria-label': t('options.label') },
+            h(
+              OptionToggle,
+              {
+                label: t('option.caseSensitive'),
+                pressed: caseSensitive,
+                onClick: () => { toggleOption('caseSensitive') },
+              },
+              h(OptionGlyph, { kind: 'caseSensitive' }),
+            ),
+            h(
+              OptionToggle,
+              {
+                label: t('option.wholeWord'),
+                pressed: wholeWord,
+                onClick: () => { toggleOption('wholeWord') },
+              },
+              h(OptionGlyph, { kind: 'wholeWord' }),
+            ),
+            h(
+              OptionToggle,
+              {
+                label: t('option.regex'),
+                pressed: regex,
+                invalid: invalidRegex,
+                onClick: () => { toggleOption('regex') },
+              },
+              h(OptionGlyph, { kind: 'regex' }),
+            ),
+          ),
           query.length === 0
             ? h('span', { className: 'dsf-count-placeholder', 'aria-hidden': 'true' })
             : h(
@@ -489,14 +585,32 @@ export function FindTrigger(props) {
           ),
         ),
         notice !== null
-          ? h('div', { className: 'dsf-notice', role: 'status' }, notice)
+          ? h(
+            'div',
+            {
+              id: invalidRegex ? errorNoticeId : undefined,
+              className: noticeIsError ? 'dsf-notice dsf-notice-error' : 'dsf-notice',
+              role: noticeIsError ? 'alert' : 'status',
+              title: invalidRegex && searchError !== null ? searchError : undefined,
+            },
+            notice,
+          )
           : null,
         showResults
           ? h(
             'div',
             { id: resultsId, ref: listRef, className: 'dsf-results' },
             emptyMessage !== null
-              ? h('div', { className: 'dsf-empty', role: 'status' }, emptyMessage)
+              ? h(
+                'div',
+                {
+                  id: invalidRegex ? errorNoticeId : undefined,
+                  className: 'dsf-empty',
+                  role: invalidRegex ? 'alert' : 'status',
+                  title: invalidRegex && searchError !== null ? searchError : undefined,
+                },
+                emptyMessage,
+              )
               : h(
                 'ul',
                 { className: 'dsf-list', 'aria-label': t('results.label') },

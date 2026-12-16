@@ -47,14 +47,29 @@ export function makeSnippet(text, offset, length) {
 }
 
 /**
- * Compile one literal query into the non-overlapping scan pattern used by both
- * the result builder and the DOM highlighter.
- * @param query - non-empty literal query.
+ * Compile one query into the global pattern used by the result builder and the
+ * DOM highlighter.
+ *
+ * Options are independent toggles:
+ * - `regex` treats the query as a regular expression instead of literal text;
+ * - `caseSensitive` drops the Unicode-aware `i` flag;
+ * - `wholeWord` requires non-word characters on both sides of the match.
+ *
+ * @param query - query text; an empty query compiles to a null pattern.
  * @param options - optional matching behavior.
- * @returns a global regular expression over the original string offsets.
+ * @returns a global pattern or a human-readable compile error.
  */
-function literalPattern(query, options) {
-  return new RegExp(escapeRegExp(query), options.caseSensitive === true ? 'gu' : 'giu')
+export function compileSearch(query, options = {}) {
+  if (typeof query !== 'string' || query.length === 0) return { ok: true, pattern: null }
+  const base = options.regex === true ? query : escapeRegExp(query)
+  const source = options.wholeWord === true
+    ? `(?<![\\p{L}\\p{N}_])(?:${base})(?![\\p{L}\\p{N}_])`
+    : base
+  try {
+    return { ok: true, pattern: new RegExp(source, options.caseSensitive === true ? 'gu' : 'giu') }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 /**
@@ -64,7 +79,7 @@ function literalPattern(query, options) {
  * nodes, so this helper shares the result builder's exact matching rules.
  *
  * @param text - text to scan.
- * @param query - literal text to locate.
+ * @param query - query text to locate.
  * @param occurrence - zero-based occurrence ordinal.
  * @param options - optional matching behavior.
  * @returns the match range, or undefined when that occurrence does not exist.
@@ -72,7 +87,9 @@ function literalPattern(query, options) {
 export function findOccurrence(text, query, occurrence = 0, options = {}) {
   if (typeof text !== 'string' || typeof query !== 'string' || query.length === 0) return undefined
   if (!Number.isInteger(occurrence) || occurrence < 0) return undefined
-  const pattern = literalPattern(query, options)
+  const compiled = compileSearch(query, options)
+  if (!compiled.ok || compiled.pattern === null) return undefined
+  const pattern = compiled.pattern
   let index = 0
   for (const found of text.matchAll(pattern)) {
     if (found.index === undefined || found[0].length === 0) continue
@@ -83,20 +100,24 @@ export function findOccurrence(text, query, occurrence = 0, options = {}) {
 }
 
 /**
- * Find every non-overlapping literal occurrence in the supplied documents.
+ * Find every non-overlapping occurrence in the supplied documents.
  *
- * Matching is case-insensitive by default. Future advanced modes (regular
- * expressions, whole words, and channel filters) extend this function's
- * options instead of forking the result shape or the UI.
+ * Matching is case-insensitive literal text by default. The `regex`,
+ * `caseSensitive`, and `wholeWord` options mirror DSH's find controls. A
+ * regular expression that matches an empty string contributes no result.
  *
  * @param documents - searchable documents in display order.
- * @param query - literal text to locate.
+ * @param query - query text to locate.
  * @param options - optional matching behavior.
  * @returns match records in document, then offset order.
+ * @throws {SyntaxError} when `regex` is enabled and the pattern does not compile.
  */
 export function findMatches(documents, query, options = {}) {
   if (!Array.isArray(documents) || typeof query !== 'string' || query.length === 0) return []
-  const pattern = literalPattern(query, options)
+  const compiled = compileSearch(query, options)
+  if (!compiled.ok) throw new SyntaxError(compiled.error)
+  const pattern = compiled.pattern
+  if (pattern === null) return []
   const matches = []
 
   for (const document of documents) {
