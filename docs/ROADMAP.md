@@ -6,7 +6,10 @@ The roadmap separates the current-session find bar from Host-backed global searc
 
 - [x] Header search button plus <kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>Command</kbd>+<kbd>F</kbd>.
 - [x] Literal, case-insensitive search over loaded user and assistant prose.
-- [x] Match count, previous/next controls, result list, click-to-jump, and in-message highlight.
+- [x] Match count, previous/next controls, click-to-jump, and in-message highlight.
+- [x] Results hidden by default behind a counter dropdown; the opened list shows all matches in a bounded, scrollable window.
+- [x] Theme-aware panel surface: white in light mode, following DSH's dark palette through theme tokens.
+- [x] Browser-tab Ctrl/Cmd+F is contextual, leaving native browser Find available outside conversations.
 - [x] Loaded-history notice when older messages are not present.
 - [x] English and Simplified Chinese UI.
 - [x] MIT license, Node tests, zero runtime dependencies.

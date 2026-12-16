@@ -30,7 +30,7 @@ export function clearHighlight(name) {
  * @returns a stylesheet fragment using theme tokens only.
  */
 export function highlightStyle(name) {
-  return `::highlight(${name}) { background-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 30%, transparent); color: inherit; }`
+  return `::highlight(${name}) { background-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent); color: inherit; }`
 }
 
 /**

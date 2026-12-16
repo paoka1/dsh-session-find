@@ -14,8 +14,6 @@ import { clearHighlight, findChatNodeElement, highlightOccurrence, highlightStyl
 import { FIND_STYLES } from './styles.js'
 
 const h = React.createElement
-/** Upper bound on result rows rendered at once; navigation still covers every match. */
-const RENDERED_RESULT_LIMIT = 80
 
 /**
  * Locate the rendered conversation element that owns this header entry.
@@ -55,7 +53,7 @@ function usePanelPosition(open, triggerRef, onHidden) {
       const width = Math.min(420, viewportWidth - 16)
       const right = Math.max(8, Math.min(viewportWidth - rect.right, viewportWidth - 8 - width))
       const top = Math.max(8, Math.min(rect.bottom + 8, viewportHeight - 160))
-      const maxHeight = Math.max(120, viewportHeight - top - 8)
+      const maxHeight = Math.max(120, Math.min(viewportHeight - top - 8, Math.round(viewportHeight * 0.72)))
       setPosition(previous => previous !== null
         && previous.top === top
         && previous.right === right
@@ -126,10 +124,12 @@ export function FindTrigger(props) {
   const chat = useChat(snapshot => open ? snapshot : null)
   const hasMore = useSession(snapshot => snapshot.hasMore)
   const loading = useSession(snapshot => snapshot.openState === 'cold' || snapshot.openState === 'loading')
+  const failed = useSession(snapshot => snapshot.openState === 'error')
   const documents = useMemo(() => extractSearchDocuments(chat), [chat])
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const [jumpFailed, setJumpFailed] = useState(false)
+  const [resultsOpen, setResultsOpen] = useState(false)
   const triggerRef = useRef(null)
   const inputRef = useRef(null)
   const listRef = useRef(null)
@@ -146,15 +146,10 @@ export function FindTrigger(props) {
   const rawId = useId()
   const highlightName = `dsf-${rawId.replace(/[^A-Za-z0-9_-]/g, '')}`
   const panelId = `${highlightName}-panel`
-  const listId = `${highlightName}-results`
+  const resultsId = `${highlightName}-results`
   const queryRef = useRef(query)
   const matchesRef = useRef(matches)
   const activeIndexRef = useRef(safeIndex)
-  const resultWindowSize = Math.min(matches.length, RENDERED_RESULT_LIMIT)
-  const resultWindowStart = resultWindowSize === 0
-    ? 0
-    : Math.min(Math.max(0, safeIndex - Math.floor(resultWindowSize / 2)), matches.length - resultWindowSize)
-  const resultWindowEnd = resultWindowStart + resultWindowSize
 
   useEffect(() => {
     queryRef.current = query
@@ -180,6 +175,7 @@ export function FindTrigger(props) {
     wasOpenRef.current = false
     previousFocusRef.current = null
     setJumpFailed(false)
+    setResultsOpen(false)
     clearHighlight(highlightName)
     if (liveTimerRef.current !== undefined) {
       window.clearTimeout(liveTimerRef.current)
@@ -244,6 +240,7 @@ export function FindTrigger(props) {
     setQuery(next)
     setActiveIndex(0)
     setJumpFailed(false)
+    if (next.length === 0) setResultsOpen(false)
     clearHighlight(highlightName)
     scheduleLiveJump(next)
   }, [highlightName, scheduleLiveJump])
@@ -320,7 +317,7 @@ export function FindTrigger(props) {
   }, [activeIndex, matches.length])
 
   useEffect(() => {
-    if (!open || query.length === 0 || position === null) return
+    if (!open || !resultsOpen || query.length === 0 || position === null) return
     const list = listRef.current
     if (list === null) return
     const row = list.querySelector(`[data-dsf-index="${safeIndex}"]`)
@@ -329,7 +326,7 @@ export function FindTrigger(props) {
     const listRect = list.getBoundingClientRect()
     if (rowRect.top < listRect.top) list.scrollTop += rowRect.top - listRect.top
     else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom
-  }, [open, position, query, safeIndex, matches.length])
+  }, [open, position, query, resultsOpen, safeIndex, matches.length])
 
   const onInputKeyDown = (event) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -380,7 +377,9 @@ export function FindTrigger(props) {
         ? t('find.noMatches')
         : t('find.position', { current: safeIndex + 1, total: matches.length })
   let emptyMessage = null
-  if (loading && documents.length === 0) {
+  if (failed && documents.length === 0) {
+    emptyMessage = t('results.error')
+  } else if (loading && documents.length === 0) {
     emptyMessage = t('results.loading')
   } else if (query.length === 0) {
     if (documents.length === 0) emptyMessage = t('results.emptyConversation')
@@ -388,12 +387,12 @@ export function FindTrigger(props) {
     emptyMessage = documents.length === 0 ? t('results.emptyConversation') : t('results.empty')
   }
   const scopeText = [t('scope.current'), ...(hasMore ? [t('scope.loaded')] : []), t('scope.channels')].join(' · ')
-  const hasBody = emptyMessage !== null || matches.length > 0
-  const notice = jumpFailed ? t('jump.unavailable') : null
-  const windowNote = matches.length > resultWindowSize
-    ? t('results.window', { start: resultWindowStart + 1, end: resultWindowEnd, total: matches.length })
-    : null
-  const visibleMatches = matches.slice(resultWindowStart, resultWindowEnd)
+  const showResults = resultsOpen && query.length > 0
+  const loadNotice = failed && documents.length === 0 && !showResults ? t('results.error') : null
+  const notice = jumpFailed ? t('jump.unavailable') : loadNotice
+  const resultsButtonLabel = resultsOpen
+    ? t('results.hide', { count: countAria })
+    : t('results.show', { count: countAria })
   const isApple = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '')
   const primaryShortcut = isApple ? '⌘F' : 'Ctrl+F'
   const primaryShortcutAria = isApple ? 'Meta+F' : 'Control+F'
@@ -423,7 +422,7 @@ export function FindTrigger(props) {
             value: query,
             placeholder: t('input.placeholder'),
             'aria-label': t('input.label'),
-            'aria-controls': matches.length > 0 ? listId : undefined,
+            'aria-controls': showResults ? resultsId : undefined,
             autoComplete: 'off',
             autoCorrect: 'off',
             autoCapitalize: 'none',
@@ -433,12 +432,24 @@ export function FindTrigger(props) {
             onCompositionStart,
             onCompositionEnd,
           }),
-          h(
-            'span',
-            { className: 'dsf-count', 'aria-live': 'polite', 'aria-atomic': 'true' },
-            h('span', { 'aria-hidden': 'true' }, countText),
-            countAria === '' ? null : h('span', { className: 'dsf-sr-only' }, countAria),
-          ),
+          query.length === 0
+            ? h('span', { className: 'dsf-count-placeholder', 'aria-hidden': 'true' })
+            : h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsf-results-toggle',
+                'aria-label': resultsButtonLabel,
+                'aria-expanded': resultsOpen,
+                'aria-controls': resultsOpen ? resultsId : undefined,
+                title: resultsButtonLabel,
+                onMouseDown: event => { event.preventDefault() },
+                onClick: () => { setResultsOpen(value => !value) },
+              },
+              h('span', { 'aria-hidden': 'true' }, countText),
+              h(ChevronIcon, { direction: resultsOpen ? 'up' : 'down' }),
+            ),
+          h('span', { className: 'dsf-sr-only', 'aria-live': 'polite', 'aria-atomic': 'true' }, countAria),
           h(
             'button',
             {
@@ -480,48 +491,38 @@ export function FindTrigger(props) {
         notice !== null
           ? h('div', { className: 'dsf-notice', role: 'status' }, notice)
           : null,
-        hasBody
+        showResults
           ? h(
             'div',
-            { ref: listRef, className: 'dsf-body' },
+            { id: resultsId, ref: listRef, className: 'dsf-results' },
             emptyMessage !== null
               ? h('div', { className: 'dsf-empty', role: 'status' }, emptyMessage)
               : h(
-                React.Fragment,
-                null,
-                windowNote !== null
-                  ? h('div', { className: 'dsf-window-note' }, windowNote)
-                  : null,
-                h(
-                  'ul',
-                  { id: listId, className: 'dsf-list', 'aria-label': t('results.label') },
-                  visibleMatches.map((match, offset) => {
-                    const index = resultWindowStart + offset
-                    return h(
-                      'li',
-                      { key: match.id },
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: index === safeIndex ? 'dsf-result dsf-result-current' : 'dsf-result',
-                          'data-dsf-index': index,
-                          'aria-current': index === safeIndex ? 'true' : undefined,
-                          onMouseDown: event => { event.preventDefault() },
-                          onClick: () => { selectResult(index) },
-                        },
-                        h('span', { className: 'dsf-role' }, match.role === 'assistant' ? t('role.assistant') : t('role.user')),
-                        h(
-                          'span',
-                          { className: 'dsf-snippet' },
-                          match.snippet.before,
-                          h('mark', null, match.snippet.match),
-                          match.snippet.after,
-                        ),
-                      ),
-                    )
-                  }),
-                ),
+                'ul',
+                { className: 'dsf-list', 'aria-label': t('results.label') },
+                matches.map((match, index) => h(
+                  'li',
+                  { key: match.id },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: index === safeIndex ? 'dsf-result dsf-result-current' : 'dsf-result',
+                      'data-dsf-index': index,
+                      'aria-current': index === safeIndex ? 'true' : undefined,
+                      onMouseDown: event => { event.preventDefault() },
+                      onClick: () => { selectResult(index) },
+                    },
+                    h('span', { className: 'dsf-role' }, match.role === 'assistant' ? t('role.assistant') : t('role.user')),
+                    h(
+                      'span',
+                      { className: 'dsf-snippet' },
+                      match.snippet.before,
+                      h('mark', null, match.snippet.match),
+                      match.snippet.after,
+                    ),
+                  ),
+                )),
               ),
           )
           : null,
@@ -546,6 +547,7 @@ export function FindTrigger(props) {
         type: 'button',
         className: 'dsf-trigger',
         'data-dsh-session-find-trigger': '',
+        'data-dsh-session-find-session': sessionId,
         'aria-label': t('action.find'),
         'aria-keyshortcuts': primaryShortcutAria,
         'aria-expanded': open,

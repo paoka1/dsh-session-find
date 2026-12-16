@@ -8,13 +8,13 @@
 2. **How matching works** — `findMatches` and `findOccurrence` implement the query rules and result shape.
 3. **How results are shown and reached** — the Client plugin owns keyboard routing, React UI, and Chat navigation.
 
-The Host half is intentionally empty in v0.1. Current-session search does not need an RPC round trip: the browser already holds the loaded conversation window.
+The Host half is intentionally empty in this release. Current-session search does not need an RPC round trip: the browser already holds the loaded conversation window.
 
 ## Package layout
 
 | File | Responsibility |
 | --- | --- |
-| `index.js` | Host plugin entry; no model-facing, storage, or service changes in v0.1. |
+| `index.js` | Host plugin entry; no model-facing, storage, or service changes in this release. |
 | `cordis.patch.yml` | Inserts the `session-find` Host row into the profile composition. |
 | `client.js` | Generated `window.__ModuleLoader__.load` artifact. Do not edit. |
 | `src/client/index.js` | Registers the locale dictionaries, header utility, and Ctrl/Cmd+F fixed action. |
@@ -45,12 +45,13 @@ The header utility is Session-scoped. Its slot `inject` face creates one `host-s
 The header button toggles its store. The fixed shortcut observer inspects the input target:
 
 - inside this plugin's own panel: refocus the input without reopening;
-- inside an element carrying `data-conversation-session`: open the store for that Session if its header utility is mounted;
-- elsewhere: open the most recently mounted header utility whose trigger is still connected and rendered; hidden headers never receive the chord;
+- inside an element carrying `data-conversation-session` (the message and composer content): open the store for that Session if its header utility is mounted;
+- on the plugin's own header trigger, resolve that trigger's Session from its data attribute; elsewhere on Desktop, open the most recently mounted header utility whose trigger is still connected and rendered; hidden headers never receive the chord;
+- elsewhere in a browser tab: leave the chord to the browser's native Find, so the plugin does not replace page search outside conversations;
 - inside `.xterm` or a `[data-code-preview]` element: leave the event alone;
 - with a modal open, during composition, or with extra modifiers: leave the event alone.
 
-The handled chord is consumed so the browser's native find bar does not open. The fixed row is deliberately not an editable command: an editable primary+F binding would conflict with DSH's contextual Find in file action, while the fixed observer can coexist with it because the code preview consumes the event first.
+The handled chord is consumed so the browser's native find bar does not open. The fixed row is deliberately not an editable command: an editable primary+F binding would conflict with DSH's contextual Find in file action, while the fixed observer can coexist with it because the code preview consumes the event first. Runtime detection comes from the DSH shortcut service; a Desktop window keeps the app-wide fallback, while a browser tab treats Ctrl/Cmd+F contextually.
 
 The widget polls its trigger's geometry while open. If the trigger leaves the rendered document (for example after a Session switch that retains the old tree), the panel closes instead of floating at a stale position.
 
@@ -65,7 +66,11 @@ The header utility's standard Slot props include `useChat` and `useSession`. The
 
 The search runs synchronously against the loaded window. There is no debounce for match calculation; only the automatic first-match navigation is delayed by 150 ms to avoid scrolling on every keystroke. IME composition suppresses that automatic jump until `compositionend`.
 
-At most 80 result rows render at once. The rendered window follows the current match, while the counter and keyboard navigation still cover all matches; a note states the displayed range when the list is larger. This keeps a common short query over a long conversation from creating thousands of buttons.
+The result list is collapsed by default. The counter is a dropdown button; pressing it opens every match in a results region capped at `min(42vh, 420px)`, with `overflow-y: auto` and overscroll containment. The whole find panel is separately capped at 72% of the viewport height. Opening the dropdown or moving the current match scrolls the active row into view, and the dropdown closes when the query is cleared or the panel closes.
+
+### Appearance
+
+The panel uses `--dsw-alias-bg-layer-1` as its surface: white in DSH's light palette and the raised dark surface under the dark palette. Hover and pressed rows use `--dsw-alias-interactive-bg-hover` so they remain visible on either surface. Focus rings use `--dsw-focus-ring-color`; current-result and snippet accents use `--dsw-alias-state-business-primary`; the shadow uses `--dsw-elevation-prominent`. Switching DSH's theme or a theme override needs no JavaScript theme reads.
 
 ### Keyboard and focus
 
@@ -130,7 +135,7 @@ No text nodes, wrappers, attributes, or message components are replaced. The plu
 - Add UI controls for options inside the panel; they should not change the result shape.
 - Consider loading more history on demand before claiming a complete-session result.
 
-Reasoning and tool content is already present in Chat snapshots (`assistant-step` blocks and tool-row data), but v0.1 deliberately excludes it. Tool rows that are folded by Chat's presentation may need the navigation layer to reveal their group before highlighting.
+Reasoning and tool content is already present in Chat snapshots (`assistant-step` blocks and tool-row data), but this release deliberately excludes it. Tool rows that are folded by Chat's presentation may need the navigation layer to reveal their group before highlighting.
 
 ### Global search
 

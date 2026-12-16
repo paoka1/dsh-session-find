@@ -48,11 +48,15 @@ function createPluginHarness() {
   const fixed = []
   let observer
   let platform = 'windows'
+  let runtime = 'desktop'
   let shortcutsInstalled = false
 
   const shortcuts = {
     get platform() {
       return platform
+    },
+    get runtime() {
+      return runtime
     },
     describeBinding: () => ({
       binding: { code: 'KeyF', modifiers: ['primary'] },
@@ -106,14 +110,18 @@ function createPluginHarness() {
     setPlatform(value) {
       platform = value
     },
+    setRuntime(value) {
+      runtime = value
+    },
   }
 }
 
-function eventTarget({ conversation, panel, codePreview }) {
+function eventTarget({ conversation, panel, codePreview, trigger }) {
   return {
     closest(selector) {
       if (selector === '.xterm, [data-code-preview]') return codePreview ? { preview: true } : null
       if (selector === '[data-dsh-session-find]') return panel ?? null
+      if (selector === '[data-dsh-session-find-trigger]') return trigger ?? null
       if (selector === '[data-conversation-session]') return conversation ?? null
       return null
     },
@@ -234,4 +242,51 @@ test('the fallback shortcut ignores a mounted host whose header is not visible',
   }
   assert.equal(shortcutInput(harness, eventTarget({ conversation })), true)
   assert.deepEqual(host.getSnapshot(), { open: true, focusRequest: 1 })
+})
+
+test('a browser tab keeps native Find outside conversations and owns the chord inside them', async () => {
+  const plugin = await loadPlugin()
+  const harness = createPluginHarness()
+  plugin.apply(harness.ctx)
+  harness.setRuntime('web')
+  const visibleTrigger = { isConnected: true, getClientRects: () => [{}] }
+  const host = harness.slots[0].options.inject('session-w').host
+  host.mount(visibleTrigger)
+
+  // Outside a conversation, the browser handles Ctrl/Cmd+F itself.
+  assert.equal(shortcutInput(harness, eventTarget({})), false)
+  assert.equal(host.getSnapshot().open, false)
+
+  // The plugin's own header trigger still opens its find bar.
+  const trigger = {
+    getAttribute: name => name === 'data-dsh-session-find-session' ? 'session-w' : null,
+  }
+  assert.equal(shortcutInput(harness, eventTarget({ trigger })), true)
+  assert.deepEqual(host.getSnapshot(), { open: true, focusRequest: 1 })
+  host.close()
+
+  // Inside the conversation, the plugin consumes the chord.
+  const conversation = {
+    getAttribute: name => name === 'data-conversation-session' ? 'session-w' : null,
+  }
+  assert.equal(shortcutInput(harness, eventTarget({ conversation })), true)
+  assert.equal(host.getSnapshot().open, true)
+})
+
+test('a focused header trigger resolves its own Session instead of the newest header', async () => {
+  const plugin = await loadPlugin()
+  const harness = createPluginHarness()
+  plugin.apply(harness.ctx)
+  const visibleTrigger = { isConnected: true, getClientRects: () => [{}] }
+  const older = harness.slots[0].options.inject('session-older').host
+  const newer = harness.slots[0].options.inject('session-newer').host
+  older.mount(visibleTrigger)
+  newer.mount(visibleTrigger)
+
+  const trigger = {
+    getAttribute: name => name === 'data-dsh-session-find-session' ? 'session-older' : null,
+  }
+  assert.equal(shortcutInput(harness, eventTarget({ trigger })), true)
+  assert.equal(older.getSnapshot().open, true)
+  assert.equal(newer.getSnapshot().open, false)
 })

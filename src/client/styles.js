@@ -2,9 +2,10 @@
  * Styles for the header trigger and the portaled find panel.
  *
  * Every class is prefixed with `dsf-` because client stylesheets are global.
- * Colors and surfaces use installed `--dsw-alias-*` theme tokens, and the
- * shadow uses DSH's shared prominent-elevation token when present, so the
- * panel follows light and dark themes and future token tuning.
+ * Surfaces use DSH's raised-layer and interactive tokens: the panel is white in
+ * the light palette and follows DSH's dark palette when the theme switches.
+ * Hover states use the translucent interactive token so they stay visible on
+ * both surfaces. The shadow uses the shared prominent-elevation token.
  */
 export const FIND_STYLES = `
 .dsf-trigger {
@@ -24,15 +25,15 @@ export const FIND_STYLES = `
 
 .dsf-trigger:focus-visible {
   color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-layer-2);
-  outline: 2px solid var(--dsw-alias-brand-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
 }
 
 @media (hover: hover) {
   .dsf-trigger:hover {
     color: var(--dsw-alias-label-primary);
-    background: var(--dsw-alias-bg-layer-2);
+    background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 
@@ -44,9 +45,9 @@ export const FIND_STYLES = `
   box-sizing: border-box;
   width: min(420px, calc(100vw - 16px));
   overflow: hidden;
-  border: 1px solid var(--dsw-alias-border-l1);
+  border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 14px;
-  background: var(--dsw-alias-bg-overlay);
+  background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
   font-family: inherit;
   font-size: 13px;
@@ -81,19 +82,59 @@ export const FIND_STYLES = `
 }
 
 .dsf-input:focus-visible {
-  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
 }
 
-.dsf-count {
+.dsf-count-placeholder {
   flex: none;
   min-width: 44px;
-  padding: 0 4px;
+  height: 28px;
+}
+
+.dsf-results-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  box-sizing: border-box;
+  min-width: 44px;
+  height: 28px;
+  padding: 0 5px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: transparent;
   color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  font: inherit;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  text-align: right;
+  line-height: 1;
   white-space: nowrap;
+}
+
+.dsf-results-toggle:focus-visible {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 0;
+}
+
+.dsf-results-toggle[aria-expanded='true'] {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+@media (hover: hover) {
+  .dsf-results-toggle:hover {
+    color: var(--dsw-alias-label-primary);
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.dsf-results-toggle svg {
+  flex: none;
 }
 
 .dsf-icon-button {
@@ -113,8 +154,8 @@ export const FIND_STYLES = `
 
 .dsf-icon-button:focus-visible {
   color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-bg-layer-2);
-  outline: 2px solid var(--dsw-alias-brand-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 0;
 }
 
@@ -126,17 +167,20 @@ export const FIND_STYLES = `
 @media (hover: hover) {
   .dsf-icon-button:not(:disabled):hover {
     color: var(--dsw-alias-label-primary);
-    background: var(--dsw-alias-bg-layer-2);
+    background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 
-.dsf-body {
-  flex: 1 1 auto;
+.dsf-results {
+  flex: 0 1 auto;
   min-height: 0;
-  overflow: auto;
+  max-height: min(42vh, 420px);
+  overflow-y: auto;
   overscroll-behavior: contain;
   padding: 4px;
   border-top: 1px solid var(--dsw-alias-border-l1);
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 .dsf-empty {
@@ -152,13 +196,6 @@ export const FIND_STYLES = `
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
   line-height: 17px;
-}
-
-.dsf-window-note {
-  padding: 4px 8px 6px;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 11px;
-  line-height: 15px;
 }
 
 .dsf-sr-only {
@@ -199,20 +236,20 @@ export const FIND_STYLES = `
 }
 
 .dsf-result:focus-visible {
-  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -2px;
 }
 
 @media (hover: hover) {
   .dsf-result:hover:not(.dsf-result-current) {
-    background: var(--dsw-alias-bg-layer-2);
+    background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 
 .dsf-result-current,
 .dsf-result-current:hover {
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
-  box-shadow: inset 2px 0 0 var(--dsw-alias-brand-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent);
+  box-shadow: inset 2px 0 0 var(--dsw-alias-state-business-primary);
 }
 
 .dsf-role {
@@ -220,7 +257,7 @@ export const FIND_STYLES = `
   padding: 1px 6px;
   border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 999px;
-  background: var(--dsw-alias-bg-layer-2);
+  background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-secondary);
   font-size: 11px;
   line-height: 16px;
@@ -242,7 +279,7 @@ export const FIND_STYLES = `
 .dsf-snippet mark {
   padding: 0 1px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 26%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, transparent);
   color: inherit;
 }
 

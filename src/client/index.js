@@ -3,7 +3,10 @@
  *
  * One header utility per Session owns the find bar. A fixed Ctrl/Cmd+F row
  * routes to the mounted bar whose conversation contains the input target, so
- * the same chord can coexist with Find in file inside code previews.
+ * the same chord can coexist with Find in file inside code previews. Desktop
+ * falls back to the visible conversation header; a browser tab leaves the
+ * chord to the browser outside conversations (except for the plugin's own
+ * trigger) so native Find remains available.
  */
 import { FindTrigger } from './find-widget.js'
 import { createHostStore } from './host-store.js'
@@ -93,7 +96,15 @@ export function apply(ctx) {
           host = id === null ? undefined : hosts.get(id)
           if (host?.mounted !== true) return
         } else {
-          host = visibleHost()
+          const ownTrigger = target !== null ? target.closest('[data-dsh-session-find-trigger]') : null
+          if (ownTrigger !== null) {
+            const id = ownTrigger.getAttribute('data-dsh-session-find-session')
+            host = id === null ? undefined : hosts.get(id)
+            if (host?.mounted !== true) return
+          } else {
+            if (scope.shortcuts.runtime === 'web') return
+            host = visibleHost()
+          }
         }
         if (host?.mounted !== true) return
         input.consume()

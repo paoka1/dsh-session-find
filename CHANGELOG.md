@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-16
+
+### Changed
+
+- Result matches are hidden by default. The match counter is now a dropdown button that opens all matches in a bounded, scrollable results window; the whole panel is capped so the dropdown never fills the screen.
+- The panel surface is white in light mode and follows DSH's dark palette through theme tokens. Hover, focus, current-result, and highlight colors now use DSH's interactive, focus-ring, and business-accent tokens.
+- In a browser tab, <kbd>Ctrl</kbd>+<kbd>F</kbd> is handled only inside a conversation, its find bar, or its header search button; elsewhere the browser's native Find remains available. Desktop keeps the app-wide visible-conversation fallback.
+
+### Fixed
+
+- The results dropdown exposes the current match count or state in its accessible name, and a conversation that fails to load now shows an explicit status instead of an empty-conversation message.
+- Activating the shortcut while focused on a header search button now resolves that button's Session rather than the newest visible header.
+
+### Removed
+
+- The 80-row result window and its "Showing X–Y of Z" note; the dropdown now renders every match inside the scrollable results region.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added
