@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Find in the current DeepSeek Harness conversation with Ctrl+F.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/paoka1/dsh-session-find.git"
+  },
+  "homepage": "https://github.com/paoka1/dsh-session-find#readme",
+  "bugs": {
+    "url": "https://github.com/paoka1/dsh-session-find/issues"
+  },
   "type": "module",
   "keywords": [
     "deepseek-harness",

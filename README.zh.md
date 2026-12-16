@@ -1,5 +1,8 @@
 # DeepSeek Harness 会话内查找
 
+[![CI](https://github.com/paoka1/dsh-session-find/actions/workflows/ci.yml/badge.svg)](https://github.com/paoka1/dsh-session-find/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 [English](README.md) | 简体中文
 
 在 DeepSeek Harness（DSH）当前会话中按 <kbd>Ctrl</kbd>+<kbd>F</kbd>（macOS 为 <kbd>Command</kbd>+<kbd>F</kbd>）查找文本。插件会打开一个紧凑的查找栏，统计匹配数量，并支持在匹配的用户消息与助手消息之间切换和跳转。

@@ -1,5 +1,8 @@
 # Session find for DeepSeek Harness
 
+[![CI](https://github.com/paoka1/dsh-session-find/actions/workflows/ci.yml/badge.svg)](https://github.com/paoka1/dsh-session-find/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 English | [简体中文](README.zh.md)
 
 Find text in the current DeepSeek Harness (DSH) conversation with <kbd>Ctrl</kbd>+<kbd>F</kbd> or <kbd>Command</kbd>+<kbd>F</kbd> on macOS. The plugin opens a compact find bar, counts matches, and lets you step through matching user and assistant messages and jump to the message that contains the current match.
