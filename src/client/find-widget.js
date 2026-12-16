@@ -1,0 +1,563 @@
+/**
+ * React find bar for one Session header.
+ *
+ * The component owns the query and result navigation, reads the loaded Chat
+ * snapshot through the slot's standard `useChat` hook, and renders its panel
+ * through the application document portal so the header's overflow clipping
+ * cannot affect it. Message DOM is addressed through the Chat target's public
+ * row markers; the plugin never wraps or rewrites Chat's own renderers.
+ */
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { extractSearchDocuments } from '../core/documents.js'
+import { findMatches } from '../core/search.js'
+import { clearHighlight, findChatNodeElement, highlightOccurrence, highlightStyle } from './highlight.js'
+import { FIND_STYLES } from './styles.js'
+
+const h = React.createElement
+/** Upper bound on result rows rendered at once; navigation still covers every match. */
+const RENDERED_RESULT_LIMIT = 80
+
+/**
+ * Locate the rendered conversation element that owns this header entry.
+ * @param trigger - this entry's trigger button, or null while unmounting.
+ * @param sessionId - Session identity used by the header.
+ * @returns the closest conversation root, with a same-session fallback.
+ */
+function conversationRoot(trigger, sessionId) {
+  const local = trigger?.closest('[data-conversation-session]') ?? null
+  if (local !== null) return local
+  for (const root of document.querySelectorAll('[data-conversation-session]')) {
+    if (root.getAttribute('data-conversation-session') === sessionId) return root
+  }
+  return null
+}
+
+/**
+ * Keep the fixed panel anchored below the trigger as its header position moves.
+ * @param open - whether the panel is visible.
+ * @param triggerRef - ref to the persisted header trigger.
+ * @param onHidden - closes the panel if its trigger leaves the rendered document.
+ * @returns `{ top, right, maxHeight }` once measured, otherwise null.
+ */
+function usePanelPosition(open, triggerRef, onHidden) {
+  const [position, setPosition] = useState(null)
+  useLayoutEffect(() => {
+    if (!open) return undefined
+    const measure = () => {
+      const trigger = triggerRef.current
+      if (trigger === null || !trigger.isConnected || trigger.getClientRects().length === 0) {
+        onHidden()
+        return
+      }
+      const rect = trigger.getBoundingClientRect()
+      const viewportWidth = window.innerWidth
+      const viewportHeight = window.innerHeight
+      const width = Math.min(420, viewportWidth - 16)
+      const right = Math.max(8, Math.min(viewportWidth - rect.right, viewportWidth - 8 - width))
+      const top = Math.max(8, Math.min(rect.bottom + 8, viewportHeight - 160))
+      const maxHeight = Math.max(120, viewportHeight - top - 8)
+      setPosition(previous => previous !== null
+        && previous.top === top
+        && previous.right === right
+        && previous.maxHeight === maxHeight
+        ? previous
+        : { top, right, maxHeight })
+    }
+    measure()
+    const timer = window.setInterval(measure, 250)
+    window.addEventListener('resize', measure)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('resize', measure)
+    }
+  }, [open, onHidden, triggerRef])
+  return position
+}
+
+function SearchIcon() {
+  return h(
+    'svg',
+    {
+      viewBox: '0 0 24 24', width: 16, height: 16, fill: 'none', stroke: 'currentColor',
+      strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+      'aria-hidden': true, focusable: 'false',
+    },
+    h('circle', { cx: 10.5, cy: 10.5, r: 6.25 }),
+    h('path', { d: 'm15.2 15.2 4.8 4.8' }),
+  )
+}
+
+function ChevronIcon({ direction }) {
+  return h(
+    'svg',
+    {
+      viewBox: '0 0 24 24', width: 16, height: 16, fill: 'none', stroke: 'currentColor',
+      strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+      'aria-hidden': true, focusable: 'false',
+    },
+    h('path', { d: direction === 'up' ? 'm6 14 6-6 6 6' : 'm6 10 6 6 6-6' }),
+  )
+}
+
+function CloseIcon() {
+  return h(
+    'svg',
+    {
+      viewBox: '0 0 24 24', width: 16, height: 16, fill: 'none', stroke: 'currentColor',
+      strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+      'aria-hidden': true, focusable: 'false',
+    },
+    h('path', { d: 'M6 6l12 12M18 6 6 18' }),
+  )
+}
+
+/**
+ * Header trigger and its portaled find panel.
+ * @param props - Session slot props, localized translate seat, and this entry's host store.
+ * @returns the trigger button plus an optional panel.
+ */
+export function FindTrigger(props) {
+  const { sessionId, host, useChat, useSession, useDocumentPortal, t } = props
+  const Portal = useDocumentPortal()
+  const state = useSyncExternalStore(host.subscribe, host.getSnapshot, host.getSnapshot)
+  const open = state.open
+  // Returning null while closed keeps Chat's streaming publications from
+  // re-rendering the header for a panel that is not visible.
+  const chat = useChat(snapshot => open ? snapshot : null)
+  const hasMore = useSession(snapshot => snapshot.hasMore)
+  const loading = useSession(snapshot => snapshot.openState === 'cold' || snapshot.openState === 'loading')
+  const documents = useMemo(() => extractSearchDocuments(chat), [chat])
+  const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [jumpFailed, setJumpFailed] = useState(false)
+  const triggerRef = useRef(null)
+  const inputRef = useRef(null)
+  const listRef = useRef(null)
+  const liveTimerRef = useRef(undefined)
+  const composingRef = useRef(false)
+  const lastFocusRequestRef = useRef(-1)
+  const lastOpenRequestRef = useRef(-1)
+  const previousFocusRef = useRef(null)
+  const wasOpenRef = useRef(false)
+  const matches = useMemo(() => findMatches(documents, query), [documents, query])
+  const safeIndex = matches.length === 0 ? 0 : Math.min(activeIndex, matches.length - 1)
+  const closeHost = useCallback(() => { host.close() }, [host])
+  const position = usePanelPosition(open, triggerRef, closeHost)
+  const rawId = useId()
+  const highlightName = `dsf-${rawId.replace(/[^A-Za-z0-9_-]/g, '')}`
+  const panelId = `${highlightName}-panel`
+  const listId = `${highlightName}-results`
+  const queryRef = useRef(query)
+  const matchesRef = useRef(matches)
+  const activeIndexRef = useRef(safeIndex)
+  const resultWindowSize = Math.min(matches.length, RENDERED_RESULT_LIMIT)
+  const resultWindowStart = resultWindowSize === 0
+    ? 0
+    : Math.min(Math.max(0, safeIndex - Math.floor(resultWindowSize / 2)), matches.length - resultWindowSize)
+  const resultWindowEnd = resultWindowStart + resultWindowSize
+
+  useEffect(() => {
+    queryRef.current = query
+    matchesRef.current = matches
+    activeIndexRef.current = safeIndex
+  })
+
+  useEffect(() => {
+    host.mount(triggerRef.current)
+    return () => { host.unmount() }
+  }, [host])
+
+  useEffect(() => () => {
+    clearHighlight(highlightName)
+    if (liveTimerRef.current !== undefined) {
+      window.clearTimeout(liveTimerRef.current)
+      liveTimerRef.current = undefined
+    }
+  }, [highlightName])
+
+  useEffect(() => {
+    if (open) return
+    wasOpenRef.current = false
+    previousFocusRef.current = null
+    setJumpFailed(false)
+    clearHighlight(highlightName)
+    if (liveTimerRef.current !== undefined) {
+      window.clearTimeout(liveTimerRef.current)
+      liveTimerRef.current = undefined
+    }
+  }, [open, highlightName])
+
+  const jumpToMatch = useCallback((match, forQuery) => {
+    clearHighlight(highlightName)
+    const root = conversationRoot(triggerRef.current, sessionId)
+    if (root === null) return false
+    const target = findChatNodeElement(root, match.key)
+    if (target === null) return false
+    const reduceMotion = typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    target.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
+    highlightOccurrence(target, forQuery, match.occurrence, highlightName)
+    return true
+  }, [highlightName, sessionId])
+
+  const goTo = useCallback((index) => {
+    const match = matchesRef.current[index]
+    if (match === undefined) return false
+    const jumped = jumpToMatch(match, queryRef.current)
+    setJumpFailed(!jumped)
+    return jumped
+  }, [jumpToMatch])
+
+  const step = useCallback((delta) => {
+    const total = matchesRef.current.length
+    if (total === 0) return
+    const next = (activeIndexRef.current + delta + total) % total
+    activeIndexRef.current = next
+    setActiveIndex(next)
+    goTo(next)
+  }, [goTo])
+
+  const selectResult = useCallback((index) => {
+    activeIndexRef.current = index
+    setActiveIndex(index)
+    goTo(index)
+  }, [goTo])
+
+  const scheduleLiveJump = useCallback((forQuery) => {
+    if (liveTimerRef.current !== undefined) {
+      window.clearTimeout(liveTimerRef.current)
+      liveTimerRef.current = undefined
+    }
+    if (!open || composingRef.current || forQuery.length === 0) return
+    liveTimerRef.current = window.setTimeout(() => {
+      liveTimerRef.current = undefined
+      if (composingRef.current || matchesRef.current.length === 0) return
+      activeIndexRef.current = 0
+      setActiveIndex(0)
+      goTo(0)
+    }, 150)
+  }, [goTo, open])
+
+  const changeQuery = useCallback((next) => {
+    queryRef.current = next
+    activeIndexRef.current = 0
+    setQuery(next)
+    setActiveIndex(0)
+    setJumpFailed(false)
+    clearHighlight(highlightName)
+    scheduleLiveJump(next)
+  }, [highlightName, scheduleLiveJump])
+
+  const close = useCallback(() => {
+    const active = document.activeElement
+    const focusWasInside = active instanceof Element && active.closest('[data-dsh-session-find]') !== null
+    const previous = previousFocusRef.current
+    previousFocusRef.current = null
+    clearHighlight(highlightName)
+    if (liveTimerRef.current !== undefined) {
+      window.clearTimeout(liveTimerRef.current)
+      liveTimerRef.current = undefined
+    }
+    host.close()
+    if (!focusWasInside) return
+    const canRestore = previous !== null
+      && previous !== document.body
+      && previous.isConnected === true
+      && typeof previous.focus === 'function'
+    if (canRestore) previous.focus({ preventScroll: true })
+    else {
+      const trigger = triggerRef.current
+      if (trigger !== null) trigger.focus({ preventScroll: true })
+    }
+  }, [highlightName, host])
+
+  const onDocumentKeyDown = useCallback((event) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+    const target = event.target
+    if (target instanceof Element
+      && (target.closest('[data-dsh-session-find]') !== null
+        || target.closest('[role="dialog"], [aria-modal="true"], [data-menu-popup], dialog') !== null)) return
+    event.preventDefault()
+    event.stopPropagation()
+    close()
+  }, [close])
+
+  useEffect(() => {
+    if (!open) return
+    if (lastOpenRequestRef.current === state.focusRequest) return
+    const wasOpen = wasOpenRef.current
+    lastOpenRequestRef.current = state.focusRequest
+    wasOpenRef.current = true
+    if (!wasOpen) {
+      const active = document.activeElement
+      previousFocusRef.current = active instanceof Element && active !== document.body ? active : null
+    }
+    const list = matchesRef.current
+    if (list.length === 0 || queryRef.current.length === 0) {
+      setJumpFailed(false)
+      return
+    }
+    const index = Math.min(activeIndexRef.current, list.length - 1)
+    activeIndexRef.current = index
+    setActiveIndex(index)
+    goTo(index)
+  }, [goTo, open, state.focusRequest])
+
+  useEffect(() => {
+    if (!open || position === null) return
+    if (lastFocusRequestRef.current === state.focusRequest) return
+    const input = inputRef.current
+    if (input === null) return
+    input.focus({ preventScroll: true })
+    input.select()
+    if (document.activeElement === input) lastFocusRequestRef.current = state.focusRequest
+  }, [open, position, state.focusRequest])
+
+  useEffect(() => {
+    if (activeIndex === 0 || activeIndex < matches.length) return
+    activeIndexRef.current = 0
+    setActiveIndex(0)
+  }, [activeIndex, matches.length])
+
+  useEffect(() => {
+    if (!open || query.length === 0 || position === null) return
+    const list = listRef.current
+    if (list === null) return
+    const row = list.querySelector(`[data-dsf-index="${safeIndex}"]`)
+    if (row === null) return
+    const rowRect = row.getBoundingClientRect()
+    const listRect = list.getBoundingClientRect()
+    if (rowRect.top < listRect.top) list.scrollTop += rowRect.top - listRect.top
+    else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom
+  }, [open, position, query, safeIndex, matches.length])
+
+  const onInputKeyDown = (event) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      step(event.shiftKey ? -1 : 1)
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      step(1)
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      step(-1)
+    }
+  }
+
+  const onPanelKeyDown = (event) => {
+    if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229 || event.defaultPrevented) return
+    event.preventDefault()
+    event.stopPropagation()
+    close()
+  }
+
+  const onCompositionStart = () => {
+    composingRef.current = true
+    if (liveTimerRef.current !== undefined) {
+      window.clearTimeout(liveTimerRef.current)
+      liveTimerRef.current = undefined
+    }
+  }
+
+  const onCompositionEnd = (event) => {
+    composingRef.current = false
+    scheduleLiveJump(event.currentTarget.value)
+  }
+
+  const countText = query.length === 0
+    ? ''
+    : loading && documents.length === 0
+      ? t('find.searching')
+      : matches.length === 0
+        ? t('find.noMatches')
+        : `${safeIndex + 1}/${matches.length}`
+  const countAria = query.length === 0
+    ? ''
+    : loading && documents.length === 0
+      ? t('find.searching')
+      : matches.length === 0
+        ? t('find.noMatches')
+        : t('find.position', { current: safeIndex + 1, total: matches.length })
+  let emptyMessage = null
+  if (loading && documents.length === 0) {
+    emptyMessage = t('results.loading')
+  } else if (query.length === 0) {
+    if (documents.length === 0) emptyMessage = t('results.emptyConversation')
+  } else if (matches.length === 0) {
+    emptyMessage = documents.length === 0 ? t('results.emptyConversation') : t('results.empty')
+  }
+  const scopeText = [t('scope.current'), ...(hasMore ? [t('scope.loaded')] : []), t('scope.channels')].join(' · ')
+  const hasBody = emptyMessage !== null || matches.length > 0
+  const notice = jumpFailed ? t('jump.unavailable') : null
+  const windowNote = matches.length > resultWindowSize
+    ? t('results.window', { start: resultWindowStart + 1, end: resultWindowEnd, total: matches.length })
+    : null
+  const visibleMatches = matches.slice(resultWindowStart, resultWindowEnd)
+  const isApple = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '')
+  const primaryShortcut = isApple ? '⌘F' : 'Ctrl+F'
+  const primaryShortcutAria = isApple ? 'Meta+F' : 'Control+F'
+
+  const panel = open && position !== null
+    ? h(
+      Portal,
+      { onKeyDown: onDocumentKeyDown },
+      h(
+        'div',
+        {
+          id: panelId,
+          className: 'dsf-panel',
+          role: 'search',
+          'aria-label': t('panel.label'),
+          'data-dsh-session-find': sessionId,
+          style: { top: position.top, right: position.right, maxHeight: position.maxHeight },
+          onKeyDown: onPanelKeyDown,
+        },
+        h(
+          'div',
+          { className: 'dsf-search-row' },
+          h('input', {
+            ref: inputRef,
+            className: 'dsf-input',
+            type: 'text',
+            value: query,
+            placeholder: t('input.placeholder'),
+            'aria-label': t('input.label'),
+            'aria-controls': matches.length > 0 ? listId : undefined,
+            autoComplete: 'off',
+            autoCorrect: 'off',
+            autoCapitalize: 'none',
+            spellCheck: false,
+            onChange: event => { changeQuery(event.target.value) },
+            onKeyDown: onInputKeyDown,
+            onCompositionStart,
+            onCompositionEnd,
+          }),
+          h(
+            'span',
+            { className: 'dsf-count', 'aria-live': 'polite', 'aria-atomic': 'true' },
+            h('span', { 'aria-hidden': 'true' }, countText),
+            countAria === '' ? null : h('span', { className: 'dsf-sr-only' }, countAria),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsf-icon-button',
+              'aria-label': t('find.previous'),
+              title: t('find.previous'),
+              disabled: matches.length === 0,
+              onMouseDown: event => { event.preventDefault() },
+              onClick: () => { step(-1) },
+            },
+            h(ChevronIcon, { direction: 'up' }),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsf-icon-button',
+              'aria-label': t('find.next'),
+              title: t('find.next'),
+              disabled: matches.length === 0,
+              onMouseDown: event => { event.preventDefault() },
+              onClick: () => { step(1) },
+            },
+            h(ChevronIcon, { direction: 'down' }),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsf-icon-button',
+              'aria-label': t('find.close'),
+              title: t('find.close'),
+              onClick: close,
+            },
+            h(CloseIcon, null),
+          ),
+        ),
+        notice !== null
+          ? h('div', { className: 'dsf-notice', role: 'status' }, notice)
+          : null,
+        hasBody
+          ? h(
+            'div',
+            { ref: listRef, className: 'dsf-body' },
+            emptyMessage !== null
+              ? h('div', { className: 'dsf-empty', role: 'status' }, emptyMessage)
+              : h(
+                React.Fragment,
+                null,
+                windowNote !== null
+                  ? h('div', { className: 'dsf-window-note' }, windowNote)
+                  : null,
+                h(
+                  'ul',
+                  { id: listId, className: 'dsf-list', 'aria-label': t('results.label') },
+                  visibleMatches.map((match, offset) => {
+                    const index = resultWindowStart + offset
+                    return h(
+                      'li',
+                      { key: match.id },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: index === safeIndex ? 'dsf-result dsf-result-current' : 'dsf-result',
+                          'data-dsf-index': index,
+                          'aria-current': index === safeIndex ? 'true' : undefined,
+                          onMouseDown: event => { event.preventDefault() },
+                          onClick: () => { selectResult(index) },
+                        },
+                        h('span', { className: 'dsf-role' }, match.role === 'assistant' ? t('role.assistant') : t('role.user')),
+                        h(
+                          'span',
+                          { className: 'dsf-snippet' },
+                          match.snippet.before,
+                          h('mark', null, match.snippet.match),
+                          match.snippet.after,
+                        ),
+                      ),
+                    )
+                  }),
+                ),
+              ),
+          )
+          : null,
+        h(
+          'div',
+          { className: 'dsf-footer' },
+          h('span', null, scopeText),
+          h('span', null, t('hint.keys')),
+        ),
+      ),
+    )
+    : null
+
+  return h(
+    React.Fragment,
+    null,
+    h('style', null, `${FIND_STYLES}\n${highlightStyle(highlightName)}`),
+    h(
+      'button',
+      {
+        ref: triggerRef,
+        type: 'button',
+        className: 'dsf-trigger',
+        'data-dsh-session-find-trigger': '',
+        'aria-label': t('action.find'),
+        'aria-keyshortcuts': primaryShortcutAria,
+        'aria-expanded': open,
+        'aria-controls': open ? panelId : undefined,
+        title: `${t('action.find')} (${primaryShortcut})`,
+        onClick: () => {
+          if (state.open) close()
+          else host.open()
+        },
+      },
+      h(SearchIcon, null),
+    ),
+    panel,
+  )
+}

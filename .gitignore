@@ -1,0 +1,7 @@
+node_modules/
+coverage/
+.scratch/
+*.log
+*.tgz
+.DS_Store
+Thumbs.db

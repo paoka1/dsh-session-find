@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session find",
+    "description": "Search loaded user and assistant messages in the current conversation with Ctrl+F (Command+F on macOS) or the header search button, step through matches, and jump to each message. Reasoning and tool calls are not searched yet."
+  }
+}
