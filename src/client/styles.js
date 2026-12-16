@@ -375,6 +375,31 @@ export const FIND_STYLES = `
   line-height: 16px;
 }
 
+.dsf-retry-button {
+  margin-inline-start: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dsf-retry-button:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+@media (hover: hover) {
+  .dsf-retry-button:hover {
+    text-decoration-thickness: 2px;
+  }
+}
+
 @container (max-width: 380px) {
   .dsf-search-row {
     flex-wrap: wrap;

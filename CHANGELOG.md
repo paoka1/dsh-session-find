@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-16
+
+### Added
+
+- Automatic older-history loading. After a valid, non-composing query stays unchanged for 250 ms, the find bar requests pages one at a time, shows progress in the footer, reports loading errors, and offers Retry. In the Chat view it activates Chat's own Load earlier control so Chat's reading anchor handles publication; other views fall back to the existing Session loader.
+- Range-aware match positioning: navigation now scrolls the matched DOM text range into the part of the scrollport below the conversation header and above the composer, also accounting for the find panel when it overlaps the match horizontally.
+- Active result preservation while older pages are prepended, using the stable match id instead of a numeric result index.
+- One automatic jump to the first match when a history page is what finally populates an initially empty result list.
+- Scroll geometry tests, active-result selection tests, and plugin tests for the injected older-history loader.
+
+### Changed
+
+- The Client plugin now declares the standard `sessions` service and requests history through the existing Session transport.
+- History loading ignores unresolved IME composition and invalid regular expressions, and stops requesting pages when the query changes or is cleared.
+- The find bar respects Chat's folded inherited history instead of trying to page rows that Chat withholds.
+- The footer now labels when inherited history is folded out of the search scope.
+- Navigation no longer uses `scrollIntoView` on the whole Chat row and no longer animates via `prefers-reduced-motion`; it centers the rendered match range directly.
+
+### Fixed
+
+- Searches in a newly opened conversation missed matches above the initially loaded window; the match count only grew after manually scrolling up. Earlier pages are now loaded automatically as the search runs.
+- Matches inside long messages were often off-screen because only the whole message row was centered.
+- Matched content could land behind the DSH header/tab strip, the composer, or the find panel.
+- Older pages arriving during a search changed the selected result index and could move the user to a different match.
+- A failed scroll positioning attempt was still reported as a successful jump.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

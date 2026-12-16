@@ -28,7 +28,7 @@ Commit the regenerated `client.js`. A review that changes source without updatin
 - Keep `src/core/` free of React, DSH, and DOM imports. It must stay usable by a future Host-backed search.
 - Keep user-visible Client text in both `en` and `zh` dictionaries (`src/client/locales.js`) and both metadata locales (`locale/`).
 - Prefix global CSS classes with `dsf-`. Use `--dsw-alias-*` theme tokens for colors and surfaces; shared elevation tokens such as `--dsw-elevation-prominent` are acceptable for shadows.
-- Do not import DSH Client packages at runtime. Use Slot standard props and injected faces instead.
+- Do not import DSH Client packages at runtime. Use Slot standard props, injected faces, and declared Cordis services such as the standard Sessions service for older history.
 - Client source must stay inside the bundler subset described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): React and relative imports, named exports, no default exports, no circular imports.
 - New shortcut or slot behavior should be exercised by `test/plugin.test.mjs` with the minimal Context harness rather than by adding browser-only test dependencies.
 
@@ -39,7 +39,7 @@ Commit the regenerated `client.js`. A review that changes source without updatin
 3. Run `npm test` and `npm run check`.
 4. Describe manual UI checks you performed (theme, locale, keyboard, and code-preview handoff) and what remains unverified.
 
-If a change touches storage, network access, or message content handling, call that out explicitly. The current release must remain local-only and side-effect free with respect to Session data.
+If a change touches storage, network access, or message content handling, call that out explicitly. The current release must remain local-only and read-only with respect to Session data; it may ask DSH's standard Session loader for existing older history.
 
 ## Reporting issues
 

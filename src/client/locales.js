@@ -30,7 +30,11 @@ export const en = {
   'jump.unavailable': "This message isn't visible in the current view. Switch to Chat or expand its process group.",
   'scope.current': 'Current conversation',
   'scope.loaded': 'Loaded history only',
+  'scope.loadingHistory': 'Loading earlier history…',
+  'scope.historyError': "Couldn't load earlier history",
+  'scope.inheritedFolded': 'Inherited history folded',
   'scope.channels': 'Message text only',
+  'history.retry': 'Retry',
   'hint.keys': 'Enter/↓ next · Shift+Enter/↑ previous · Esc close',
   'shortcut.find': 'Find in conversation',
 }
@@ -65,7 +69,11 @@ export const zh = {
   'jump.unavailable': '当前视图看不到这条消息。请切换到 Chat，或展开它所在的过程分组。',
   'scope.current': '当前会话',
   'scope.loaded': '仅已加载的历史',
+  'scope.loadingHistory': '正在加载更早的历史…',
+  'scope.historyError': '更早的历史加载失败',
+  'scope.inheritedFolded': '继承的历史已折叠',
   'scope.channels': '仅消息正文',
+  'history.retry': '重试',
   'hint.keys': 'Enter/↓ 下一个 · Shift+Enter/↑ 上一个 · Esc 关闭',
   'shortcut.find': '在会话中查找',
 }

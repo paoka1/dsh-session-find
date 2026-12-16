@@ -8,7 +8,7 @@
 2. **How matching works** — `findMatches` and `findOccurrence` implement the query rules and result shape.
 3. **How results are shown and reached** — the Client plugin owns keyboard routing, React UI, and Chat navigation.
 
-The Host half is intentionally empty in this release. Current-session search does not need an RPC round trip: the browser already holds the loaded conversation window.
+The Host half remains empty in this release: there is no new search service. The browser owns matching and navigation, and asks DSH's existing Sessions service to load earlier history pages only when a query needs them.
 
 ## Package layout
 
@@ -17,10 +17,12 @@ The Host half is intentionally empty in this release. Current-session search doe
 | `index.js` | Host plugin entry; no model-facing, storage, or service changes in this release. |
 | `cordis.patch.yml` | Inserts the `session-find` Host row into the profile composition. |
 | `client.js` | Generated `window.__ModuleLoader__.load` artifact. Do not edit. |
-| `src/client/index.js` | Registers the locale dictionaries, header utility, and Ctrl/Cmd+F fixed action. |
+| `src/client/index.js` | Registers the locale dictionaries, header utility, Ctrl/Cmd+F fixed action, and the older-history loader used by that utility. |
 | `src/client/find-widget.js` | React trigger and portaled find panel. |
 | `src/client/host-store.js` | Per-Session open/focus state shared by the header entry and shortcut. |
 | `src/client/highlight.js` | Chat-row lookup and CSS Custom Highlight rendering. |
+| `src/client/scroll.js` | Range-aware scroll centering that avoids conversation chrome. |
+| `src/client/selection.js` | Stable active-result resolution when the match list changes. |
 | `src/client/styles.js` | Token-only, `dsf-`-prefixed styles. |
 | `src/client/locales.js` | Runtime English and Simplified Chinese copy. |
 | `src/core/search.js` | Pure matcher, snippet builder, and occurrence lookup. |
@@ -38,7 +40,7 @@ The Host half is intentionally empty in this release. Current-session search doe
 - one `session-find` entry in `conversation.session.header.utilities` with `order: 0`;
 - one fixed shortcut action, `sessionFind.find`, bound to the primary modifier plus `KeyF`.
 
-The header utility is Session-scoped. Its slot `inject` face creates one `host-store` per Session and gives the component a stable store handle. The shortcut observer uses those same stores.
+The header utility is Session-scoped. Its slot `inject` face creates one `host-store` per Session and gives the component a stable store handle plus an older-history loader. The loader uses Chat's rendered Load earlier control when Chat is mounted; the Client plugin also declares the standard `sessions` service so the same loader can call `ctx.sessions.binding(sessionId).session.loadOlder()` when no Chat control is on screen. Both paths use existing Session transport rather than adding a new Host API. The shortcut observer uses the same stores.
 
 ### Opening and focus
 
@@ -62,11 +64,15 @@ The header utility's standard Slot props include `useChat` and `useSession`. The
 1. selects the current Chat target snapshot with `useChat(snapshot => open ? snapshot : null)`, so Chat's streaming publications do not re-render the header for a closed panel;
 2. derives documents with `extractSearchDocuments`, which keeps visible `user`, `steering`, and `assistant-step` prose and ignores hidden rows, reasoning blocks, and tool data;
 3. derives matches with `findMatches(documents, query)`;
-4. notes `useSession(snapshot => snapshot.hasMore)` so the footer can say when only loaded history is being searched, and the Session's cold/loading state so an empty snapshot reads as loading rather than as an empty conversation.
+4. observes `hasMore`, `firstSeq`, `historyLoadStatus`, and the Session's cold/loading state from `useSession`.
 
-The search runs synchronously against the loaded window. There is no debounce for match calculation; only the automatic first-match navigation is delayed by 150 ms to avoid scrolling on every keystroke. IME composition suppresses that automatic jump until `compositionend`.
+The search runs synchronously against the loaded window. When the panel is open, the query is valid and has been stable for 250 ms outside IME composition, the Session is open, and `hasMore` is true, an effect requests one older page at a time. The readiness timer is keyed to the exact query text, so intermediate or invalid queries never start history paging. Like Chat, `hasMore` means `SessionSnapshot.hasMore && !inheritedHistoryFolded`; inherited history that Chat withholds is not treated as missing searchable history. Loading only starts while `historyLoadStatus` is `idle`, and `firstSeq` plus the Chat documents are dependencies so a consumed page immediately allows the next request.
 
-The result list is collapsed by default. The counter is a dropdown button; pressing it opens every match in a results region capped at `min(42vh, 420px)`, with `overflow-y: auto` and overscroll containment. The whole find panel is separately capped at 72% of the viewport height. Opening the dropdown or moving the current match scrolls the active row into view, and the dropdown closes when the query is cleared or the panel closes.
+The request path respects Chat's shared history window. When the Chat view's own Load earlier control is rendered for this Session, the plugin activates that control: Chat then prepares, consumes, and anchors the page through its normal viewport protocol. This is the normal Chat path; it also means Chat's normal manual-load reading side effects apply, including pausing auto-follow while the page loads. The Client plugin's `sessions` service and direct `loadOlder()` call are the fallback when no Chat control is mounted, such as in another conversation view, so no Chat viewport is displaced. A fallback page that is already in flight when the user switches back to Chat can publish before Chat runs its own anchor preparation; that switch is a narrow border case. The footer reports progress, reports a history error, reports folded inherited history, and offers Retry. Loading stops when the query is cleared, the panel closes, or history is exhausted; one in-flight page completes. Because older pages prepend matches, the active match is tracked by its stable match id rather than by index; `resolveActiveIndex` maps that id to the new index so the current selection follows the message the user was on. If matches first appear only after a page arrives, the pending first-match jump runs once; later prepends do not re-navigate.
+
+There is no debounce for match calculation; only the automatic first-match navigation is delayed by 150 ms to avoid scrolling on every keystroke. IME composition suppresses that automatic jump until `compositionend`.
+
+The result list is collapsed by default. The counter is a dropdown button; pressing it opens every match in a results region capped at `min(42vh, 420px)`, with `overflow-y: auto` and overscroll containment. The whole find panel is separately capped at 72% of the viewport height. Opening the dropdown, moving the current match, or seeing the preserved active index move to a new numeric position scrolls the active row into view, and the dropdown closes when the query is cleared or the panel closes.
 
 Three toggle buttons sit between the input and the counter: `Aa` toggles case sensitivity, `ab` toggles whole-word matching, and `.*` toggles regular-expression mode. They combine freely, update results immediately, and reset navigation to the first match. Options are component state in the mounted Session header, so they survive closing and reopening the find bar but are not written to disk.
 
@@ -116,16 +122,17 @@ Matching is compiled by `compileSearch`. It builds a global pattern with the `u`
 
 ## Navigation and highlight
 
-The widget locates its conversation root from the header entry's DOM ancestry (`[data-conversation-session]`). A result carries its stable Chat node key. Rows are selected by the Chat target's `data-chat-node-key` marker; for assistant rows split into parts, the response part is preferred. The target scrolls into view with `scrollIntoView({ block: 'center' })`, reduced when the browser requests reduced motion.
+The widget locates its conversation root from the header entry's DOM ancestry (`[data-conversation-session]`). A result carries its stable Chat node key. Rows are selected by the Chat target's `data-chat-node-key` marker; for assistant rows split into parts, the response part is preferred.
 
-The current occurrence is marked with the CSS Custom Highlight API:
+The visible occurrence is marked with the CSS Custom Highlight API, and the same DOM `Range` drives navigation:
 
 1. collect visible text nodes under the row and join them with offsets;
 2. use `findOccurrence` with the result's occurrence ordinal;
 3. fall back to the first occurrence if the rendered text differs from the extracted text;
-4. create a DOM `Range` and register a `Highlight` under a unique name.
+4. create a DOM `Range` and register a `Highlight` under a unique name when the API is available;
+5. pass that range (or, if none was found, the row) to `scrollMatchIntoView`.
 
-No text nodes, wrappers, attributes, or message components are replaced. The plugin owns only its `::highlight(...)` pseudo-element style and removes its registry entry when closing or unmounting.
+`scrollMatchIntoView` finds the conversation scrollport, computes the usable vertical band by subtracting the conversation header, sticky composer seat, and this plugin's own panel when it overlaps the match horizontally, centers the first line of the match range in that band, and assigns the resulting `scrollTop`. The pure geometry lives in `computeSafeBand` and `scrollTopForCenter`. A range fallback keeps scrolling useful when a browser lacks CSS Highlights. No text nodes, wrappers, attributes, or message components are replaced; the plugin owns only its `::highlight(...)` pseudo-element style and removes its registry entry when closing or unmounting.
 
 ## Extension points
 
@@ -133,7 +140,7 @@ No text nodes, wrappers, attributes, or message components are replaced. The plu
 
 - Add channel flags to `extractSearchDocuments` and include the corresponding Chat node kinds or block kinds.
 - Keep the option toggles and the pure `compileSearch`/`findMatches` pair aligned when new match modes are added.
-- Consider loading more history on demand before claiming a complete-session result.
+- Consider explicit cancellation or a per-query opt-out for automatic older-history loading.
 
 Reasoning and tool content is already present in Chat snapshots (`assistant-step` blocks and tool-row data), but this release deliberately excludes it. Tool rows that are folded by Chat's presentation may need the navigation layer to reveal their group before highlighting.
 
@@ -149,6 +156,6 @@ The current DOM highlight and in-session jump logic can be reused after a result
 
 ## Testing strategy
 
-- Node tests cover matching, option combinations (case, whole word, regex), Unicode offsets, snippets, literal escaping, error handling, document extraction, and the generated bundle's registration and shortcut routing with a lightweight Context harness.
+- Node tests cover matching, option combinations (case, whole word, regex), Unicode offsets, snippets, literal escaping, error handling, document extraction, safe-band scroll geometry, the header face's older-history loader, and the generated bundle's registration and shortcut routing with a lightweight Context harness.
 - `npm run check` verifies that `client.js` is in sync and both runtime entries parse.
 - Browser visual and interaction checks are manual while the plugin is consumed through a live DSH page. Verify light and dark themes, English and Chinese locales, header hover/focus, keyboard navigation, code-preview handoff, and scroll/highlight behavior.

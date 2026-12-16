@@ -46,10 +46,12 @@ export function highlightStyle(name) {
  * @param occurrence - zero-based occurrence ordinal within the extracted document.
  * @param options - active matching options (case, whole-word, regex).
  * @param name - highlight registry name owned by one find bar.
- * @returns whether a range was produced and registered.
+ * @returns the rendered DOM Range for the match, or null when no rendered
+ *   range could be located. The range is also registered as a highlight when
+ *   the CSS Custom Highlight API is available.
  */
 export function highlightOccurrence(root, query, occurrence, options, name) {
-  if (!supportsHighlights() || root === null || root === undefined) return false
+  if (root === null || root === undefined) return null
   const segments = []
   let text = ''
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
@@ -64,21 +66,21 @@ export function highlightOccurrence(root, query, occurrence, options, name) {
     segments.push({ node, start: text.length, end: text.length + value.length })
     text += value
   }
-  if (text.length === 0) return false
+  if (text.length === 0) return null
 
   const range = findOccurrence(text, query, occurrence, options) ?? findOccurrence(text, query, 0, options)
-  if (range === undefined) return false
+  if (range === undefined) return null
   const start = range.offset
   const end = range.offset + range.length
   const startSegment = segments.find(segment => start >= segment.start && start < segment.end)
   const endSegment = segments.find(segment => end > segment.start && end <= segment.end)
-  if (startSegment === undefined || endSegment === undefined) return false
+  if (startSegment === undefined || endSegment === undefined) return null
 
   const domRange = document.createRange()
   domRange.setStart(startSegment.node, start - startSegment.start)
   domRange.setEnd(endSegment.node, end - endSegment.start)
-  CSS.highlights.set(name, new Highlight(domRange))
-  return true
+  if (supportsHighlights()) CSS.highlights.set(name, new Highlight(domRange))
+  return domRange
 }
 
 /**

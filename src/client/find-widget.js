@@ -1,19 +1,23 @@
 /**
  * React find bar for one Session header.
  *
- * The component owns the query and result navigation, reads the loaded Chat
- * snapshot through the slot's standard `useChat` hook, and renders its panel
- * through the application document portal so the header's overflow clipping
- * cannot affect it. Message DOM is addressed through the Chat target's public
- * row markers; the plugin never wraps or rewrites Chat's own renderers.
+ * The component owns the query and result navigation, reads the Chat snapshot
+ * through the slot's standard `useChat` hook, requests older history while a
+ * query is active, and renders its panel through the application document
+ * portal so the header's overflow clipping cannot affect it. Message DOM is
+ * addressed through the Chat target's public row markers; the plugin never
+ * wraps or rewrites Chat's own renderers.
  */
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { extractSearchDocuments } from '../core/documents.js'
 import { compileSearch, findMatches } from '../core/search.js'
 import { clearHighlight, findChatNodeElement, highlightOccurrence, highlightStyle } from './highlight.js'
+import { scrollMatchIntoView } from './scroll.js'
+import { resolveActiveIndex } from './selection.js'
 import { FIND_STYLES } from './styles.js'
 
 const h = React.createElement
+const HISTORY_LOAD_DELAY_MS = 250
 
 /**
  * Locate the rendered conversation element that owns this header entry.
@@ -142,27 +146,33 @@ function OptionToggle({ label, pressed, invalid, onClick, children }) {
  * @returns the trigger button plus an optional panel.
  */
 export function FindTrigger(props) {
-  const { sessionId, host, useChat, useSession, useDocumentPortal, t } = props
+  const { sessionId, host, loadOlder, useChat, useConversation, useSession, useDocumentPortal, t } = props
   const Portal = useDocumentPortal()
   const state = useSyncExternalStore(host.subscribe, host.getSnapshot, host.getSnapshot)
   const open = state.open
   // Returning null while closed keeps Chat's streaming publications from
   // re-rendering the header for a panel that is not visible.
   const chat = useChat(snapshot => open ? snapshot : null)
-  const hasMore = useSession(snapshot => snapshot.hasMore)
+  const inheritedFolded = useConversation(snapshot => snapshot.inheritedHistoryFolded === true)
+  const hasMore = useSession(snapshot => snapshot.hasMore) && !inheritedFolded
+  const firstSeq = useSession(snapshot => snapshot.firstSeq)
   const loading = useSession(snapshot => snapshot.openState === 'cold' || snapshot.openState === 'loading')
   const failed = useSession(snapshot => snapshot.openState === 'error')
+  const historyLoadStatus = useSession(snapshot => snapshot.historyLoadStatus)
   const documents = useMemo(() => extractSearchDocuments(chat), [chat])
   const [query, setQuery] = useState('')
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [wholeWord, setWholeWord] = useState(false)
   const [regex, setRegex] = useState(false)
+  const [composing, setComposing] = useState(false)
+  const [historyReadyQuery, setHistoryReadyQuery] = useState(null)
   const [activeIndex, setActiveIndex] = useState(0)
   const [jumpFailed, setJumpFailed] = useState(false)
   const [resultsOpen, setResultsOpen] = useState(false)
   const triggerRef = useRef(null)
   const inputRef = useRef(null)
   const listRef = useRef(null)
+  const panelRef = useRef(null)
   const liveTimerRef = useRef(undefined)
   const composingRef = useRef(false)
   const lastFocusRequestRef = useRef(-1)
@@ -179,7 +189,13 @@ export function FindTrigger(props) {
   const matches = search.matches
   const searchError = search.error
   const safeIndex = matches.length === 0 ? 0 : Math.min(activeIndex, matches.length - 1)
+  const autoLoadHistory = open && historyReadyQuery === query && searchError === null && !composing
+    && query.length > 0 && hasMore && !loading && !failed && typeof loadOlder === 'function'
   const closeHost = useCallback(() => { host.close() }, [host])
+  const requestOlderHistory = useCallback(() => {
+    if (typeof loadOlder !== 'function') return
+    void Promise.resolve().then(() => loadOlder(sessionId)).catch(() => {})
+  }, [loadOlder, sessionId])
   const position = usePanelPosition(open, triggerRef, closeHost)
   const rawId = useId()
   const highlightName = `dsf-${rawId.replace(/[^A-Za-z0-9_-]/g, '')}`
@@ -190,6 +206,8 @@ export function FindTrigger(props) {
   const matchesRef = useRef(matches)
   const activeIndexRef = useRef(safeIndex)
   const optionsRef = useRef(searchOptions)
+  const activeMatchIdRef = useRef(null)
+  const pendingInitialJumpRef = useRef(false)
 
   useEffect(() => {
     queryRef.current = query
@@ -197,6 +215,20 @@ export function FindTrigger(props) {
     activeIndexRef.current = safeIndex
     optionsRef.current = searchOptions
   })
+
+  useEffect(() => {
+    if (!open || query.length === 0 || searchError !== null || composing) {
+      setHistoryReadyQuery(null)
+      return undefined
+    }
+    const timer = window.setTimeout(() => setHistoryReadyQuery(query), HISTORY_LOAD_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [composing, open, query, searchError])
+
+  useEffect(() => {
+    if (!autoLoadHistory || historyLoadStatus !== 'idle') return
+    requestOlderHistory()
+  }, [autoLoadHistory, documents, firstSeq, historyLoadStatus, requestOlderHistory])
 
   useEffect(() => {
     host.mount(triggerRef.current)
@@ -215,6 +247,7 @@ export function FindTrigger(props) {
     if (open) return
     wasOpenRef.current = false
     previousFocusRef.current = null
+    pendingInitialJumpRef.current = false
     setJumpFailed(false)
     setResultsOpen(false)
     clearHighlight(highlightName)
@@ -230,16 +263,18 @@ export function FindTrigger(props) {
     if (root === null) return false
     const target = findChatNodeElement(root, match.key)
     if (target === null) return false
-    const reduceMotion = typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    target.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
-    highlightOccurrence(target, forQuery, match.occurrence, optionsRef.current, highlightName)
-    return true
+    const range = highlightOccurrence(target, forQuery, match.occurrence, optionsRef.current, highlightName)
+    return scrollMatchIntoView({ root, trigger: triggerRef.current, target, range, panel: panelRef.current })
   }, [highlightName, sessionId])
 
   const goTo = useCallback((index) => {
     const match = matchesRef.current[index]
-    if (match === undefined) return false
+    if (match === undefined) {
+      activeMatchIdRef.current = null
+      return false
+    }
+    pendingInitialJumpRef.current = false
+    activeMatchIdRef.current = match.id
     const jumped = jumpToMatch(match, queryRef.current)
     setJumpFailed(!jumped)
     return jumped
@@ -268,7 +303,11 @@ export function FindTrigger(props) {
     if (!open || composingRef.current || forQuery.length === 0) return
     liveTimerRef.current = window.setTimeout(() => {
       liveTimerRef.current = undefined
-      if (composingRef.current || matchesRef.current.length === 0) return
+      if (composingRef.current) return
+      if (matchesRef.current.length === 0) {
+        pendingInitialJumpRef.current = true
+        return
+      }
       activeIndexRef.current = 0
       setActiveIndex(0)
       goTo(0)
@@ -278,6 +317,8 @@ export function FindTrigger(props) {
   const changeQuery = useCallback((next) => {
     queryRef.current = next
     activeIndexRef.current = 0
+    activeMatchIdRef.current = null
+    pendingInitialJumpRef.current = false
     setQuery(next)
     setActiveIndex(0)
     setJumpFailed(false)
@@ -291,6 +332,8 @@ export function FindTrigger(props) {
     else if (option === 'wholeWord') setWholeWord(value => !value)
     else setRegex(value => !value)
     activeIndexRef.current = 0
+    activeMatchIdRef.current = null
+    pendingInitialJumpRef.current = false
     setActiveIndex(0)
     setJumpFailed(false)
     clearHighlight(highlightName)
@@ -332,7 +375,7 @@ export function FindTrigger(props) {
   }, [close])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || position === null) return
     if (lastOpenRequestRef.current === state.focusRequest) return
     const wasOpen = wasOpenRef.current
     lastOpenRequestRef.current = state.focusRequest
@@ -341,8 +384,14 @@ export function FindTrigger(props) {
       const active = document.activeElement
       previousFocusRef.current = active instanceof Element && active !== document.body ? active : null
     }
+    pendingInitialJumpRef.current = false
     const list = matchesRef.current
-    if (list.length === 0 || queryRef.current.length === 0) {
+    if (queryRef.current.length === 0) {
+      setJumpFailed(false)
+      return
+    }
+    if (list.length === 0) {
+      pendingInitialJumpRef.current = true
       setJumpFailed(false)
       return
     }
@@ -350,7 +399,7 @@ export function FindTrigger(props) {
     activeIndexRef.current = index
     setActiveIndex(index)
     goTo(index)
-  }, [goTo, open, state.focusRequest])
+  }, [goTo, open, position, state.focusRequest])
 
   useEffect(() => {
     if (!open || position === null) return
@@ -363,10 +412,30 @@ export function FindTrigger(props) {
   }, [open, position, state.focusRequest])
 
   useEffect(() => {
-    if (activeIndex === 0 || activeIndex < matches.length) return
+    if (matches.length === 0) {
+      activeMatchIdRef.current = null
+      if (activeIndexRef.current !== 0) {
+        activeIndexRef.current = 0
+        setActiveIndex(0)
+      }
+      return
+    }
+    const index = resolveActiveIndex(matches, activeMatchIdRef.current, activeIndexRef.current)
+    activeMatchIdRef.current = matches[index].id
+    if (index !== activeIndexRef.current) {
+      activeIndexRef.current = index
+      setActiveIndex(index)
+    }
+  }, [matches])
+
+  useEffect(() => {
+    if (!pendingInitialJumpRef.current) return
+    if (!open || query.length === 0 || searchError !== null || composing) return
+    if (matches.length === 0) return
     activeIndexRef.current = 0
     setActiveIndex(0)
-  }, [activeIndex, matches.length])
+    goTo(0)
+  }, [composing, goTo, matches, open, query, searchError])
 
   useEffect(() => {
     if (!open || !resultsOpen || query.length === 0 || position === null) return
@@ -403,6 +472,7 @@ export function FindTrigger(props) {
 
   const onCompositionStart = () => {
     composingRef.current = true
+    setComposing(true)
     if (liveTimerRef.current !== undefined) {
       window.clearTimeout(liveTimerRef.current)
       liveTimerRef.current = undefined
@@ -411,6 +481,7 @@ export function FindTrigger(props) {
 
   const onCompositionEnd = (event) => {
     composingRef.current = false
+    setComposing(false)
     scheduleLiveJump(event.currentTarget.value)
   }
 
@@ -445,7 +516,18 @@ export function FindTrigger(props) {
   } else if (matches.length === 0) {
     emptyMessage = documents.length === 0 ? t('results.emptyConversation') : t('results.empty')
   }
-  const scopeText = [t('scope.current'), ...(hasMore ? [t('scope.loaded')] : []), t('scope.channels')].join(' · ')
+  const historyFailed = historyLoadStatus === 'error'
+  const historyScope = inheritedFolded
+    ? t('scope.inheritedFolded')
+    : hasMore
+      ? (historyFailed ? t('scope.historyError') : autoLoadHistory ? t('scope.loadingHistory') : t('scope.loaded'))
+      : null
+  const scopeText = [
+    t('scope.current'),
+    ...(historyScope !== null ? [historyScope] : []),
+    t('scope.channels'),
+  ].join(' · ')
+  const showHistoryRetry = historyFailed && hasMore && !loading && !failed && typeof loadOlder === 'function'
   const showResults = resultsOpen && query.length > 0
   const searchNotice = invalidRegex && !showResults ? t('find.invalidRegex') : null
   const loadNotice = !invalidRegex && failed && documents.length === 0 && !showResults ? t('results.error') : null
@@ -467,6 +549,7 @@ export function FindTrigger(props) {
         'div',
         {
           id: panelId,
+          ref: panelRef,
           className: 'dsf-panel',
           role: 'search',
           'aria-label': t('panel.label'),
@@ -643,7 +726,19 @@ export function FindTrigger(props) {
         h(
           'div',
           { className: 'dsf-footer' },
-          h('span', null, scopeText),
+          h(
+            'span',
+            null,
+            h('span', { role: 'status' }, scopeText),
+            showHistoryRetry
+              ? h('button', {
+                type: 'button',
+                className: 'dsf-retry-button',
+                onMouseDown: (event) => { event.preventDefault() },
+                onClick: requestOlderHistory,
+              }, t('history.retry'))
+              : null,
+          ),
           h('span', null, t('hint.keys')),
         ),
       ),

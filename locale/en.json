@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session find",
-    "description": "Search loaded user and assistant messages in the current conversation with Ctrl+F (Command+F on macOS) or the header search button, using case, whole-word, and regular-expression options, then jump to each match. Reasoning and tool calls are not searched yet."
+    "description": "Search user and assistant messages in the current conversation with Ctrl+F (Command+F on macOS) or the header search button, using case, whole-word, and regular-expression options, then jump to each exact match. The find bar loads earlier history automatically once a valid query settles. Reasoning and tool calls are not searched yet."
   }
 }

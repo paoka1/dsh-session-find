@@ -46,10 +46,12 @@ function createPluginHarness() {
   const effects = []
   const slots = []
   const fixed = []
+  const loadOlderCalls = []
   let observer
   let platform = 'windows'
   let runtime = 'desktop'
   let shortcutsInstalled = false
+  let sessionSnapshot = { openState: 'open', hasMore: true, historyLoadStatus: 'idle' }
 
   const shortcuts = {
     get platform() {
@@ -75,6 +77,20 @@ function createPluginHarness() {
   }
 
   const ctx = {
+    sessions: {
+      binding(sessionId) {
+        return {
+          session: {
+            getSnapshot() {
+              return sessionSnapshot
+            },
+            async loadOlder() {
+              loadOlderCalls.push(sessionId)
+            },
+          },
+        }
+      },
+    },
     effect(fn) {
       const dispose = fn()
       if (typeof dispose === 'function') effects.push(dispose)
@@ -107,11 +123,15 @@ function createPluginHarness() {
     get shortcutsInstalled() {
       return shortcutsInstalled
     },
+    loadOlderCalls,
     setPlatform(value) {
       platform = value
     },
     setRuntime(value) {
       runtime = value
+    },
+    setSessionSnapshot(value) {
+      sessionSnapshot = value
     },
   }
 }
@@ -146,7 +166,7 @@ function shortcutInput(harness, target, overrides = {}) {
 
 test('the generated client registers its header slot, locale namespace, and fixed shortcut', async () => {
   const plugin = await loadPlugin()
-  assert.deepEqual(plugin.inject, ['slots', 'locale'])
+  assert.deepEqual(plugin.inject, ['slots', 'locale', 'sessions'])
   const harness = createPluginHarness()
   plugin.apply(harness.ctx)
 
@@ -166,6 +186,37 @@ test('the generated client registers its header slot, locale namespace, and fixe
   const second = slot.options.inject('session-a')
   assert.equal(first.host, second.host)
   assert.equal(first.host.sessionId, 'session-a')
+})
+
+test('the header face can request older history for its own session', async () => {
+  const plugin = await loadPlugin()
+  const harness = createPluginHarness()
+  plugin.apply(harness.ctx)
+  const face = harness.slots[0].options.inject('session-a')
+  assert.equal(typeof face.loadOlder, 'function')
+  await face.loadOlder('session-a')
+  assert.deepEqual(harness.loadOlderCalls, ['session-a'])
+})
+
+test('the history loader skips a non-idle or exhausted Session but retries an error', async () => {
+  const plugin = await loadPlugin()
+  const harness = createPluginHarness()
+  plugin.apply(harness.ctx)
+  const face = harness.slots[0].options.inject('session-a')
+
+  harness.setSessionSnapshot({ openState: 'open', hasMore: true, historyLoadStatus: 'loading' })
+  await face.loadOlder('session-a')
+  harness.setSessionSnapshot({ openState: 'open', hasMore: true, historyLoadStatus: 'pendingConsumption' })
+  await face.loadOlder('session-a')
+  harness.setSessionSnapshot({ openState: 'open', hasMore: false, historyLoadStatus: 'idle' })
+  await face.loadOlder('session-a')
+  harness.setSessionSnapshot({ openState: 'cold', hasMore: true, historyLoadStatus: 'idle' })
+  await face.loadOlder('session-a')
+  assert.deepEqual(harness.loadOlderCalls, [])
+
+  harness.setSessionSnapshot({ openState: 'open', hasMore: true, historyLoadStatus: 'error' })
+  await face.loadOlder('session-a')
+  assert.deepEqual(harness.loadOlderCalls, ['session-a'])
 })
 
 test('the shortcut opens the mounted host whose conversation owns the target', async () => {

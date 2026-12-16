@@ -20,7 +20,7 @@ Known limits are listed in the [README](../README.md#scope-and-limitations).
 
 Goal: let users search beyond main prose and express more precise queries without changing the core find-bar workflow.
 
-The three match-option toggles (case, whole word, and regular expression) shipped in package `0.2.0`; channel filters and history/navigation work remain open.
+The three match-option toggles (case, whole word, and regular expression) shipped in package `0.2.0`. Automatic older-history loading, range-based positioning, and result preservation across history prepends shipped in `0.2.1`; channel filters and revealing folded process rows remain open.
 
 ### Search options
 
@@ -36,12 +36,17 @@ The three match-option toggles (case, whole word, and regular expression) shippe
 ### Navigation
 
 - [ ] Reveal folded process/reasoning rows when navigating to their match, or explain why the match cannot be revealed.
-- [ ] Load earlier history on demand from the panel, with a progress indicator and cancellation.
-- [ ] Keep the current highlight and result position stable when new messages arrive or history is prepended.
+- [x] Load earlier history automatically after a valid query settles, with footer progress, an error state, and Retry.
+- [x] Use Chat's own load-earlier path when Chat is rendered so history publication keeps Chat's reading anchor.
+- [ ] Cancel an in-flight history load or explicitly opt out for the current query.
+- [ ] Use a history-only loader that does not pause Chat's reader follow state while pages load.
+- [x] Keep the current result position stable when new messages arrive or history is prepended by tracking the active match id.
+- [x] Scroll the matched text itself into the usable area below the conversation header and above the composer.
 
 ### Engineering
 
 - [x] Unit tests for regex flags, validation, and whole-word behavior.
+- [x] Unit tests for safe-band scroll geometry.
 - [ ] Unit tests for new channel extraction once those filters exist.
 - [x] Keep the pure matcher free of DOM and React so it can be reused by global search.
 - [ ] Manually verify each new option in light/dark themes and both locales.

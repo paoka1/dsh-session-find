@@ -3,10 +3,11 @@
  *
  * One header utility per Session owns the find bar. A fixed Ctrl/Cmd+F row
  * routes to the mounted bar whose conversation contains the input target, so
- * the same chord can coexist with Find in file inside code previews. Desktop
- * falls back to the visible conversation header; a browser tab leaves the
- * chord to the browser outside conversations (except for the plugin's own
- * trigger) so native Find remains available.
+ * the same chord can coexist with Find in file inside code previews. The same
+ * mount also exposes DSH's Session history loader to the widget. Desktop falls
+ * back to the visible conversation header; a browser tab leaves the chord to
+ * the browser outside conversations (except for the plugin's own trigger) so
+ * native Find remains available.
  */
 import { FindTrigger } from './find-widget.js'
 import { createHostStore } from './host-store.js'
@@ -17,7 +18,7 @@ const FIND = { code: 'KeyF', modifiers: ['primary'] }
 const SHORTCUT_ID = 'sessionFind.find'
 const TRIGGER_ID = 'session-find'
 
-export const inject = ['slots', 'locale']
+export const inject = ['slots', 'locale', 'sessions']
 
 /**
  * Register the localized copy, Session-header find bar, and fixed shortcut.
@@ -45,13 +46,43 @@ export function apply(ctx) {
     }
     return latest
   }
+  // Chat owns the reading-line anchor used when older pages are published.
+  // Prefer its rendered "Load earlier" control when Chat is on screen; other
+  // conversation views have no Chat anchor to disturb and use the Session
+  // loader directly.
+  const chatLoadEarlierButton = (sessionId) => {
+    if (typeof document === 'undefined') return null
+    for (const root of document.querySelectorAll('[data-conversation-session]')) {
+      if (root.getAttribute('data-conversation-session') !== sessionId) continue
+      const button = root.querySelector('[data-chat-history] button')
+      if (button === null || button.disabled === true || button.getClientRects().length === 0) continue
+      return button
+    }
+    return null
+  }
+  const loadOlder = (sessionId) => {
+    const binding = ctx.sessions.binding(sessionId)
+    if (binding === undefined) return Promise.resolve()
+    const session = binding.session
+    const snapshot = session.getSnapshot()
+    if (snapshot.openState !== 'open' || !snapshot.hasMore) return Promise.resolve()
+    if (snapshot.historyLoadStatus === 'loading' || snapshot.historyLoadStatus === 'pendingConsumption') {
+      return Promise.resolve()
+    }
+    const chatButton = chatLoadEarlierButton(sessionId)
+    if (chatButton !== null) {
+      chatButton.click()
+      return Promise.resolve()
+    }
+    return session.loadOlder().catch(() => {})
+  }
 
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',
     id: TRIGGER_ID,
     order: 0,
     locale: NS,
-    inject: sessionId => ({ host: hostFor(sessionId) }),
+    inject: sessionId => ({ host: hostFor(sessionId), loadOlder }),
   }, FindTrigger))
 
   ctx.inject(['shortcuts'], (scope) => {

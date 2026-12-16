@@ -300,10 +300,12 @@ function highlightStyle(name) {
  * @param occurrence - zero-based occurrence ordinal within the extracted document.
  * @param options - active matching options (case, whole-word, regex).
  * @param name - highlight registry name owned by one find bar.
- * @returns whether a range was produced and registered.
+ * @returns the rendered DOM Range for the match, or null when no rendered
+ *   range could be located. The range is also registered as a highlight when
+ *   the CSS Custom Highlight API is available.
  */
 function highlightOccurrence(root, query, occurrence, options, name) {
-  if (!supportsHighlights() || root === null || root === undefined) return false
+  if (root === null || root === undefined) return null
   const segments = []
   let text = ''
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
@@ -318,21 +320,21 @@ function highlightOccurrence(root, query, occurrence, options, name) {
     segments.push({ node, start: text.length, end: text.length + value.length })
     text += value
   }
-  if (text.length === 0) return false
+  if (text.length === 0) return null
 
   const range = findOccurrence(text, query, occurrence, options) ?? findOccurrence(text, query, 0, options)
-  if (range === undefined) return false
+  if (range === undefined) return null
   const start = range.offset
   const end = range.offset + range.length
   const startSegment = segments.find(segment => start >= segment.start && start < segment.end)
   const endSegment = segments.find(segment => end > segment.start && end <= segment.end)
-  if (startSegment === undefined || endSegment === undefined) return false
+  if (startSegment === undefined || endSegment === undefined) return null
 
   const domRange = document.createRange()
   domRange.setStart(startSegment.node, start - startSegment.start)
   domRange.setEnd(endSegment.node, end - endSegment.start)
-  CSS.highlights.set(name, new Highlight(domRange))
-  return true
+  if (supportsHighlights()) CSS.highlights.set(name, new Highlight(domRange))
+  return domRange
 }
 
 /**
@@ -363,6 +365,166 @@ function findChatNodeElement(root, key) {
   return { supportsHighlights, clearHighlight, highlightStyle, highlightOccurrence, findChatNodeElement }
 })()
 const __m3 = (() => {
+
+/**
+ * Conversation scroll positioning for the current find match.
+ *
+ * Centering a whole Chat row is not precise enough: the match may sit deep
+ * inside a long message, and the DSH header, the sticky composer seat, or this
+ * plugin's own panel can cover the rows at the edges. This helper centers the
+ * matched DOM Range inside the part of the scrollport that is actually usable.
+ */
+
+/** Space kept between the focused match and the usable viewport edges. */
+const SAFE_BAND_PADDING = 12
+
+/** Minimum usable band height before this helper falls back to the full scrollport. */
+const MIN_SAFE_BAND_HEIGHT = 56
+
+/**
+ * Subtract overlays from a scrollport rectangle.
+ * @param scrollRect - the scrollport's client rectangle.
+ * @param topObstacles - rectangles covering the top of the scrollport.
+ * @param bottomObstacles - rectangles covering the bottom of the scrollport.
+ * @param padding - inset applied to both usable edges.
+ * @returns the vertical band between the obstacles, after padding.
+ */
+function computeSafeBand(
+  scrollRect,
+  topObstacles = [],
+  bottomObstacles = [],
+  padding = SAFE_BAND_PADDING,
+) {
+  let top = scrollRect.top
+  let bottom = scrollRect.bottom
+  for (const rect of topObstacles) {
+    if (rect.bottom <= scrollRect.top || rect.top >= scrollRect.bottom) continue
+    top = Math.max(top, Math.min(rect.bottom, scrollRect.bottom))
+  }
+  for (const rect of bottomObstacles) {
+    if (rect.top >= scrollRect.bottom || rect.bottom <= scrollRect.top) continue
+    bottom = Math.min(bottom, Math.max(rect.top, scrollRect.top))
+  }
+  return { top: top + padding, bottom: bottom - padding }
+}
+
+/**
+ * Compute a scrollTop that places a focus center at a target band center.
+ * @param input - current scroll position, limits, and vertical centers.
+ * @returns the clamped scrollTop.
+ */
+function scrollTopForCenter({ scrollTop, maxScrollTop, focusCenter, bandCenter }) {
+  const next = scrollTop + focusCenter - bandCenter
+  return Math.max(0, Math.min(maxScrollTop, next))
+}
+
+/**
+ * Read the first painted rectangle of a DOM Range.
+ * @param range - rendered match range, or null.
+ * @returns the first non-empty client rect, or null.
+ */
+function firstClientRect(range) {
+  if (range === null || range === undefined) return null
+  for (const rect of range.getClientRects()) {
+    if (rect.width > 0 && rect.height > 0) return rect
+  }
+  return null
+}
+
+/**
+ * Find the nearest vertically scrollable ancestor as a fallback.
+ * @param element - starting element.
+ * @returns a scrollable element, or null.
+ */
+function scrollableAncestor(element) {
+  let current = element.parentElement
+  while (current !== null) {
+    const style = window.getComputedStyle(current)
+    if (/(auto|scroll|overlay)/u.test(style.overflowY) && current.scrollHeight > current.clientHeight + 1) {
+      return current
+    }
+    current = current.parentElement
+  }
+  return null
+}
+
+/**
+ * Scroll the conversation so the matched text is visible below its header and
+ * above the composer. The match range is preferred over the whole message row;
+ * when no range is available the row itself is the focus.
+ *
+ * @param input - conversation root, header trigger, target row, match range, and find panel.
+ * @returns whether a scroll container was found and positioned.
+ */
+function scrollMatchIntoView({ root, trigger, target, range, panel }) {
+  if (root === null || root === undefined || target === null || target === undefined) return false
+  const scroller = root.querySelector('[data-conversation-scroll]') ?? scrollableAncestor(target)
+  if (scroller === null) return false
+  const scrollRect = scroller.getBoundingClientRect()
+  if (scrollRect.width <= 0 || scrollRect.height <= 0) return false
+  const focusRect = firstClientRect(range) ?? target.getBoundingClientRect()
+  if (focusRect.width <= 0 && focusRect.height <= 0) return false
+
+  const header = trigger?.closest('header') ?? null
+  const topObstacles = header === null ? [] : [header.getBoundingClientRect()]
+  const bottomObstacles = [...root.querySelectorAll('[data-composer-seat]')]
+    .map(element => element.getBoundingClientRect())
+
+  let band = computeSafeBand(scrollRect, topObstacles, bottomObstacles)
+  if (panel !== null && panel !== undefined) {
+    const panelRect = panel.getBoundingClientRect()
+    const overlapsFocus = panelRect.right > focusRect.left
+      && panelRect.left < focusRect.right
+      && panelRect.bottom > scrollRect.top
+      && panelRect.top < scrollRect.bottom
+    if (overlapsFocus) {
+      const withPanel = computeSafeBand(scrollRect, [...topObstacles, panelRect], bottomObstacles)
+      if (withPanel.bottom - withPanel.top >= MIN_SAFE_BAND_HEIGHT) band = withPanel
+    }
+  }
+  if (band.bottom - band.top < MIN_SAFE_BAND_HEIGHT) {
+    const fallback = computeSafeBand(scrollRect, [], [])
+    if (fallback.bottom - fallback.top > band.bottom - band.top) band = fallback
+  }
+  if (band.bottom <= band.top) band = { top: scrollRect.top, bottom: scrollRect.bottom }
+
+  const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+  const next = scrollTopForCenter({
+    scrollTop: scroller.scrollTop,
+    maxScrollTop,
+    focusCenter: focusRect.top + focusRect.height / 2,
+    bandCenter: (band.top + band.bottom) / 2,
+  })
+  if (Math.abs(next - scroller.scrollTop) > 0.5) scroller.scrollTop = next
+  return true
+}
+  return { SAFE_BAND_PADDING, MIN_SAFE_BAND_HEIGHT, computeSafeBand, scrollTopForCenter, scrollMatchIntoView }
+})()
+const __m4 = (() => {
+
+/**
+ * Resolve the active result after the match list changes.
+ *
+ * Older history pages prepend matches, so a numeric index no longer names the
+ * same result. Prefer the stable match id and clamp only when that result has
+ * disappeared.
+ *
+ * @param matches - current result list.
+ * @param activeId - stable id of the selected result, or null.
+ * @param fallbackIndex - previous numeric position, used for clamping/adoption.
+ * @returns the selected index, or 0 when there are no matches.
+ */
+function resolveActiveIndex(matches, activeId, fallbackIndex) {
+  if (matches.length === 0) return 0
+  if (activeId !== null) {
+    const found = matches.findIndex(match => match.id === activeId)
+    if (found !== -1) return found
+  }
+  return Math.min(fallbackIndex, matches.length - 1)
+}
+  return { resolveActiveIndex }
+})()
+const __m5 = (() => {
 
 /**
  * Styles for the header trigger and the portaled find panel.
@@ -741,6 +903,31 @@ const FIND_STYLES = `
   line-height: 16px;
 }
 
+.dsf-retry-button {
+  margin-inline-start: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dsf-retry-button:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+@media (hover: hover) {
+  .dsf-retry-button:hover {
+    text-decoration-thickness: 2px;
+  }
+}
+
 @container (max-width: 380px) {
   .dsf-search-row {
     flex-wrap: wrap;
@@ -754,24 +941,28 @@ const FIND_STYLES = `
 `
   return { FIND_STYLES }
 })()
-const __m4 = (() => {
+const __m6 = (() => {
   const React = __reactDefault;
   const { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = __react;
   const { extractSearchDocuments } = __m0;
   const { compileSearch, findMatches } = __m1;
   const { clearHighlight, findChatNodeElement, highlightOccurrence, highlightStyle } = __m2;
-  const { FIND_STYLES } = __m3;
+  const { scrollMatchIntoView } = __m3;
+  const { resolveActiveIndex } = __m4;
+  const { FIND_STYLES } = __m5;
 /**
  * React find bar for one Session header.
  *
- * The component owns the query and result navigation, reads the loaded Chat
- * snapshot through the slot's standard `useChat` hook, and renders its panel
- * through the application document portal so the header's overflow clipping
- * cannot affect it. Message DOM is addressed through the Chat target's public
- * row markers; the plugin never wraps or rewrites Chat's own renderers.
+ * The component owns the query and result navigation, reads the Chat snapshot
+ * through the slot's standard `useChat` hook, requests older history while a
+ * query is active, and renders its panel through the application document
+ * portal so the header's overflow clipping cannot affect it. Message DOM is
+ * addressed through the Chat target's public row markers; the plugin never
+ * wraps or rewrites Chat's own renderers.
  */
 
 const h = React.createElement
+const HISTORY_LOAD_DELAY_MS = 250
 
 /**
  * Locate the rendered conversation element that owns this header entry.
@@ -900,27 +1091,33 @@ function OptionToggle({ label, pressed, invalid, onClick, children }) {
  * @returns the trigger button plus an optional panel.
  */
 function FindTrigger(props) {
-  const { sessionId, host, useChat, useSession, useDocumentPortal, t } = props
+  const { sessionId, host, loadOlder, useChat, useConversation, useSession, useDocumentPortal, t } = props
   const Portal = useDocumentPortal()
   const state = useSyncExternalStore(host.subscribe, host.getSnapshot, host.getSnapshot)
   const open = state.open
   // Returning null while closed keeps Chat's streaming publications from
   // re-rendering the header for a panel that is not visible.
   const chat = useChat(snapshot => open ? snapshot : null)
-  const hasMore = useSession(snapshot => snapshot.hasMore)
+  const inheritedFolded = useConversation(snapshot => snapshot.inheritedHistoryFolded === true)
+  const hasMore = useSession(snapshot => snapshot.hasMore) && !inheritedFolded
+  const firstSeq = useSession(snapshot => snapshot.firstSeq)
   const loading = useSession(snapshot => snapshot.openState === 'cold' || snapshot.openState === 'loading')
   const failed = useSession(snapshot => snapshot.openState === 'error')
+  const historyLoadStatus = useSession(snapshot => snapshot.historyLoadStatus)
   const documents = useMemo(() => extractSearchDocuments(chat), [chat])
   const [query, setQuery] = useState('')
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [wholeWord, setWholeWord] = useState(false)
   const [regex, setRegex] = useState(false)
+  const [composing, setComposing] = useState(false)
+  const [historyReadyQuery, setHistoryReadyQuery] = useState(null)
   const [activeIndex, setActiveIndex] = useState(0)
   const [jumpFailed, setJumpFailed] = useState(false)
   const [resultsOpen, setResultsOpen] = useState(false)
   const triggerRef = useRef(null)
   const inputRef = useRef(null)
   const listRef = useRef(null)
+  const panelRef = useRef(null)
   const liveTimerRef = useRef(undefined)
   const composingRef = useRef(false)
   const lastFocusRequestRef = useRef(-1)
@@ -937,7 +1134,13 @@ function FindTrigger(props) {
   const matches = search.matches
   const searchError = search.error
   const safeIndex = matches.length === 0 ? 0 : Math.min(activeIndex, matches.length - 1)
+  const autoLoadHistory = open && historyReadyQuery === query && searchError === null && !composing
+    && query.length > 0 && hasMore && !loading && !failed && typeof loadOlder === 'function'
   const closeHost = useCallback(() => { host.close() }, [host])
+  const requestOlderHistory = useCallback(() => {
+    if (typeof loadOlder !== 'function') return
+    void Promise.resolve().then(() => loadOlder(sessionId)).catch(() => {})
+  }, [loadOlder, sessionId])
   const position = usePanelPosition(open, triggerRef, closeHost)
   const rawId = useId()
   const highlightName = `dsf-${rawId.replace(/[^A-Za-z0-9_-]/g, '')}`
@@ -948,6 +1151,8 @@ function FindTrigger(props) {
   const matchesRef = useRef(matches)
   const activeIndexRef = useRef(safeIndex)
   const optionsRef = useRef(searchOptions)
+  const activeMatchIdRef = useRef(null)
+  const pendingInitialJumpRef = useRef(false)
 
   useEffect(() => {
     queryRef.current = query
@@ -955,6 +1160,20 @@ function FindTrigger(props) {
     activeIndexRef.current = safeIndex
     optionsRef.current = searchOptions
   })
+
+  useEffect(() => {
+    if (!open || query.length === 0 || searchError !== null || composing) {
+      setHistoryReadyQuery(null)
+      return undefined
+    }
+    const timer = window.setTimeout(() => setHistoryReadyQuery(query), HISTORY_LOAD_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [composing, open, query, searchError])
+
+  useEffect(() => {
+    if (!autoLoadHistory || historyLoadStatus !== 'idle') return
+    requestOlderHistory()
+  }, [autoLoadHistory, documents, firstSeq, historyLoadStatus, requestOlderHistory])
 
   useEffect(() => {
     host.mount(triggerRef.current)
@@ -973,6 +1192,7 @@ function FindTrigger(props) {
     if (open) return
     wasOpenRef.current = false
     previousFocusRef.current = null
+    pendingInitialJumpRef.current = false
     setJumpFailed(false)
     setResultsOpen(false)
     clearHighlight(highlightName)
@@ -988,16 +1208,18 @@ function FindTrigger(props) {
     if (root === null) return false
     const target = findChatNodeElement(root, match.key)
     if (target === null) return false
-    const reduceMotion = typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    target.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' })
-    highlightOccurrence(target, forQuery, match.occurrence, optionsRef.current, highlightName)
-    return true
+    const range = highlightOccurrence(target, forQuery, match.occurrence, optionsRef.current, highlightName)
+    return scrollMatchIntoView({ root, trigger: triggerRef.current, target, range, panel: panelRef.current })
   }, [highlightName, sessionId])
 
   const goTo = useCallback((index) => {
     const match = matchesRef.current[index]
-    if (match === undefined) return false
+    if (match === undefined) {
+      activeMatchIdRef.current = null
+      return false
+    }
+    pendingInitialJumpRef.current = false
+    activeMatchIdRef.current = match.id
     const jumped = jumpToMatch(match, queryRef.current)
     setJumpFailed(!jumped)
     return jumped
@@ -1026,7 +1248,11 @@ function FindTrigger(props) {
     if (!open || composingRef.current || forQuery.length === 0) return
     liveTimerRef.current = window.setTimeout(() => {
       liveTimerRef.current = undefined
-      if (composingRef.current || matchesRef.current.length === 0) return
+      if (composingRef.current) return
+      if (matchesRef.current.length === 0) {
+        pendingInitialJumpRef.current = true
+        return
+      }
       activeIndexRef.current = 0
       setActiveIndex(0)
       goTo(0)
@@ -1036,6 +1262,8 @@ function FindTrigger(props) {
   const changeQuery = useCallback((next) => {
     queryRef.current = next
     activeIndexRef.current = 0
+    activeMatchIdRef.current = null
+    pendingInitialJumpRef.current = false
     setQuery(next)
     setActiveIndex(0)
     setJumpFailed(false)
@@ -1049,6 +1277,8 @@ function FindTrigger(props) {
     else if (option === 'wholeWord') setWholeWord(value => !value)
     else setRegex(value => !value)
     activeIndexRef.current = 0
+    activeMatchIdRef.current = null
+    pendingInitialJumpRef.current = false
     setActiveIndex(0)
     setJumpFailed(false)
     clearHighlight(highlightName)
@@ -1090,7 +1320,7 @@ function FindTrigger(props) {
   }, [close])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || position === null) return
     if (lastOpenRequestRef.current === state.focusRequest) return
     const wasOpen = wasOpenRef.current
     lastOpenRequestRef.current = state.focusRequest
@@ -1099,8 +1329,14 @@ function FindTrigger(props) {
       const active = document.activeElement
       previousFocusRef.current = active instanceof Element && active !== document.body ? active : null
     }
+    pendingInitialJumpRef.current = false
     const list = matchesRef.current
-    if (list.length === 0 || queryRef.current.length === 0) {
+    if (queryRef.current.length === 0) {
+      setJumpFailed(false)
+      return
+    }
+    if (list.length === 0) {
+      pendingInitialJumpRef.current = true
       setJumpFailed(false)
       return
     }
@@ -1108,7 +1344,7 @@ function FindTrigger(props) {
     activeIndexRef.current = index
     setActiveIndex(index)
     goTo(index)
-  }, [goTo, open, state.focusRequest])
+  }, [goTo, open, position, state.focusRequest])
 
   useEffect(() => {
     if (!open || position === null) return
@@ -1121,10 +1357,30 @@ function FindTrigger(props) {
   }, [open, position, state.focusRequest])
 
   useEffect(() => {
-    if (activeIndex === 0 || activeIndex < matches.length) return
+    if (matches.length === 0) {
+      activeMatchIdRef.current = null
+      if (activeIndexRef.current !== 0) {
+        activeIndexRef.current = 0
+        setActiveIndex(0)
+      }
+      return
+    }
+    const index = resolveActiveIndex(matches, activeMatchIdRef.current, activeIndexRef.current)
+    activeMatchIdRef.current = matches[index].id
+    if (index !== activeIndexRef.current) {
+      activeIndexRef.current = index
+      setActiveIndex(index)
+    }
+  }, [matches])
+
+  useEffect(() => {
+    if (!pendingInitialJumpRef.current) return
+    if (!open || query.length === 0 || searchError !== null || composing) return
+    if (matches.length === 0) return
     activeIndexRef.current = 0
     setActiveIndex(0)
-  }, [activeIndex, matches.length])
+    goTo(0)
+  }, [composing, goTo, matches, open, query, searchError])
 
   useEffect(() => {
     if (!open || !resultsOpen || query.length === 0 || position === null) return
@@ -1161,6 +1417,7 @@ function FindTrigger(props) {
 
   const onCompositionStart = () => {
     composingRef.current = true
+    setComposing(true)
     if (liveTimerRef.current !== undefined) {
       window.clearTimeout(liveTimerRef.current)
       liveTimerRef.current = undefined
@@ -1169,6 +1426,7 @@ function FindTrigger(props) {
 
   const onCompositionEnd = (event) => {
     composingRef.current = false
+    setComposing(false)
     scheduleLiveJump(event.currentTarget.value)
   }
 
@@ -1203,7 +1461,18 @@ function FindTrigger(props) {
   } else if (matches.length === 0) {
     emptyMessage = documents.length === 0 ? t('results.emptyConversation') : t('results.empty')
   }
-  const scopeText = [t('scope.current'), ...(hasMore ? [t('scope.loaded')] : []), t('scope.channels')].join(' · ')
+  const historyFailed = historyLoadStatus === 'error'
+  const historyScope = inheritedFolded
+    ? t('scope.inheritedFolded')
+    : hasMore
+      ? (historyFailed ? t('scope.historyError') : autoLoadHistory ? t('scope.loadingHistory') : t('scope.loaded'))
+      : null
+  const scopeText = [
+    t('scope.current'),
+    ...(historyScope !== null ? [historyScope] : []),
+    t('scope.channels'),
+  ].join(' · ')
+  const showHistoryRetry = historyFailed && hasMore && !loading && !failed && typeof loadOlder === 'function'
   const showResults = resultsOpen && query.length > 0
   const searchNotice = invalidRegex && !showResults ? t('find.invalidRegex') : null
   const loadNotice = !invalidRegex && failed && documents.length === 0 && !showResults ? t('results.error') : null
@@ -1225,6 +1494,7 @@ function FindTrigger(props) {
         'div',
         {
           id: panelId,
+          ref: panelRef,
           className: 'dsf-panel',
           role: 'search',
           'aria-label': t('panel.label'),
@@ -1401,7 +1671,19 @@ function FindTrigger(props) {
         h(
           'div',
           { className: 'dsf-footer' },
-          h('span', null, scopeText),
+          h(
+            'span',
+            null,
+            h('span', { role: 'status' }, scopeText),
+            showHistoryRetry
+              ? h('button', {
+                type: 'button',
+                className: 'dsf-retry-button',
+                onMouseDown: (event) => { event.preventDefault() },
+                onClick: requestOlderHistory,
+              }, t('history.retry'))
+              : null,
+          ),
           h('span', null, t('hint.keys')),
         ),
       ),
@@ -1437,7 +1719,7 @@ function FindTrigger(props) {
 }
   return { FindTrigger }
 })()
-const __m5 = (() => {
+const __m7 = (() => {
 
 /**
  * Per-Session external store for one find-bar instance.
@@ -1513,7 +1795,7 @@ function createHostStore(sessionId, takeOrder) {
 }
   return { createHostStore }
 })()
-const __m6 = (() => {
+const __m8 = (() => {
 
 /** Client-side runtime copy for the find bar, trigger, and shortcut row. */
 
@@ -1547,7 +1829,11 @@ const en = {
   'jump.unavailable': "This message isn't visible in the current view. Switch to Chat or expand its process group.",
   'scope.current': 'Current conversation',
   'scope.loaded': 'Loaded history only',
+  'scope.loadingHistory': 'Loading earlier history…',
+  'scope.historyError': "Couldn't load earlier history",
+  'scope.inheritedFolded': 'Inherited history folded',
   'scope.channels': 'Message text only',
+  'history.retry': 'Retry',
   'hint.keys': 'Enter/↓ next · Shift+Enter/↑ previous · Esc close',
   'shortcut.find': 'Find in conversation',
 }
@@ -1582,25 +1868,30 @@ const zh = {
   'jump.unavailable': '当前视图看不到这条消息。请切换到 Chat，或展开它所在的过程分组。',
   'scope.current': '当前会话',
   'scope.loaded': '仅已加载的历史',
+  'scope.loadingHistory': '正在加载更早的历史…',
+  'scope.historyError': '更早的历史加载失败',
+  'scope.inheritedFolded': '继承的历史已折叠',
   'scope.channels': '仅消息正文',
+  'history.retry': '重试',
   'hint.keys': 'Enter/↓ 下一个 · Shift+Enter/↑ 上一个 · Esc 关闭',
   'shortcut.find': '在会话中查找',
 }
   return { en, zh }
 })()
-const __m7 = (() => {
-  const { FindTrigger } = __m4;
-  const { createHostStore } = __m5;
-  const { en, zh } = __m6;
+const __m9 = (() => {
+  const { FindTrigger } = __m6;
+  const { createHostStore } = __m7;
+  const { en, zh } = __m8;
 /**
  * Client entry for dsh-session-find.
  *
  * One header utility per Session owns the find bar. A fixed Ctrl/Cmd+F row
  * routes to the mounted bar whose conversation contains the input target, so
- * the same chord can coexist with Find in file inside code previews. Desktop
- * falls back to the visible conversation header; a browser tab leaves the
- * chord to the browser outside conversations (except for the plugin's own
- * trigger) so native Find remains available.
+ * the same chord can coexist with Find in file inside code previews. The same
+ * mount also exposes DSH's Session history loader to the widget. Desktop falls
+ * back to the visible conversation header; a browser tab leaves the chord to
+ * the browser outside conversations (except for the plugin's own trigger) so
+ * native Find remains available.
  */
 
 const NS = 'sessionFind'
@@ -1608,7 +1899,7 @@ const FIND = { code: 'KeyF', modifiers: ['primary'] }
 const SHORTCUT_ID = 'sessionFind.find'
 const TRIGGER_ID = 'session-find'
 
-const inject = ['slots', 'locale']
+const inject = ['slots', 'locale', 'sessions']
 
 /**
  * Register the localized copy, Session-header find bar, and fixed shortcut.
@@ -1636,13 +1927,43 @@ function apply(ctx) {
     }
     return latest
   }
+  // Chat owns the reading-line anchor used when older pages are published.
+  // Prefer its rendered "Load earlier" control when Chat is on screen; other
+  // conversation views have no Chat anchor to disturb and use the Session
+  // loader directly.
+  const chatLoadEarlierButton = (sessionId) => {
+    if (typeof document === 'undefined') return null
+    for (const root of document.querySelectorAll('[data-conversation-session]')) {
+      if (root.getAttribute('data-conversation-session') !== sessionId) continue
+      const button = root.querySelector('[data-chat-history] button')
+      if (button === null || button.disabled === true || button.getClientRects().length === 0) continue
+      return button
+    }
+    return null
+  }
+  const loadOlder = (sessionId) => {
+    const binding = ctx.sessions.binding(sessionId)
+    if (binding === undefined) return Promise.resolve()
+    const session = binding.session
+    const snapshot = session.getSnapshot()
+    if (snapshot.openState !== 'open' || !snapshot.hasMore) return Promise.resolve()
+    if (snapshot.historyLoadStatus === 'loading' || snapshot.historyLoadStatus === 'pendingConsumption') {
+      return Promise.resolve()
+    }
+    const chatButton = chatLoadEarlierButton(sessionId)
+    if (chatButton !== null) {
+      chatButton.click()
+      return Promise.resolve()
+    }
+    return session.loadOlder().catch(() => {})
+  }
 
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',
     id: TRIGGER_ID,
     order: 0,
     locale: NS,
-    inject: sessionId => ({ host: hostFor(sessionId) }),
+    inject: sessionId => ({ host: hostFor(sessionId), loadOlder }),
   }, FindTrigger))
 
   ctx.inject(['shortcuts'], (scope) => {
@@ -1710,6 +2031,6 @@ function apply(ctx) {
 }
   return { inject, apply }
 })()
-    return __m7
+    return __m9
   },
 })
