@@ -82,29 +82,3 @@ export function highlightOccurrence(root, query, occurrence, options, name) {
   if (supportsHighlights()) CSS.highlights.set(name, new Highlight(domRange))
   return domRange
 }
-
-/**
- * Find the rendered Chat row for a snapshot node key.
- *
- * The Chat target exposes `data-chat-node-key` on its row wrappers. Assistant
- * replies can have separate reasoning and response parts; navigation prefers
- * the response part so a prose match lands on the visible answer.
- *
- * @param root - conversation root containing the Chat rows.
- * @param key - stable Chat node key from the search document.
- * @returns the best matching visible row, or null when it is not rendered.
- */
-export function findChatNodeElement(root, key) {
-  const candidates = []
-  for (const element of root.querySelectorAll('[data-chat-node-key]')) {
-    if (element.getAttribute('data-chat-node-key') !== key) continue
-    if (element.closest('[hidden]') !== null) continue
-    if (element.getAttribute('data-turn-process-hidden') !== null) continue
-    if (element.getClientRects().length === 0) continue
-    candidates.push(element)
-  }
-  if (candidates.length === 0) return null
-  return candidates.find(element => element.getAttribute('data-chat-group-part') === 'response')
-    ?? candidates.find(element => element.getAttribute('data-chat-group-part') === null)
-    ?? candidates[0]
-}

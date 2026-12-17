@@ -129,10 +129,16 @@ export function findMatches(documents, query, options = {}) {
       const length = found[0].length
       if (offset === undefined || length === 0) continue
       matches.push({
-        id: `${document.key}:${offset}`,
+        id: `${document.id ?? document.key}:${offset}`,
         key: document.key,
-        documentId: document.id,
+        documentId: document.id ?? document.key,
         role: document.role,
+        channel: document.channel,
+        nodeKind: document.nodeKind,
+        part: document.part,
+        callId: document.callId,
+        callPath: document.callPath,
+        label: document.label,
         seq: document.seq,
         turn: document.turn,
         time: document.time,

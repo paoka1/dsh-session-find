@@ -31,6 +31,7 @@ Commit the regenerated `client.js`. A review that changes source without updatin
 - Do not import DSH Client packages at runtime. Use Slot standard props, injected faces, and declared Cordis services such as the standard Sessions service for older history.
 - Client source must stay inside the bundler subset described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): React and relative imports, named exports, no default exports, no circular imports.
 - New shortcut or slot behavior should be exercised by `test/plugin.test.mjs` with the minimal Context harness rather than by adding browser-only test dependencies.
+- Channel extraction changes should add pure tests in `test/channels.test.mjs`. Navigation changes should keep using Chat's rendered markers; do not add DOM emulation for fold reveal, which is checked manually in a live Client.
 
 ## Pull requests
 

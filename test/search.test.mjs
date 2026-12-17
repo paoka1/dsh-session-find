@@ -71,6 +71,42 @@ test('malformed documents are ignored', () => {
   assert.equal(matches[0].key, 'ok')
 })
 
+test('documents sharing a Chat key keep unique match ids and channel metadata', () => {
+  const channelDocuments = [
+    {
+      id: 'a1', key: 'a1', role: 'assistant', channel: 'text', nodeKind: 'assistant-step',
+      part: 'response', text: 'needle',
+    },
+    {
+      id: 'a1:reasoning', key: 'a1', role: 'assistant', channel: 'reasoning',
+      nodeKind: 'assistant-step', part: 'reasoning', text: 'needle',
+    },
+    {
+      id: 't1:tool:root>child', key: 't1', role: 'tool', channel: 'tool', nodeKind: 'tool-call',
+      callId: 'child', callPath: ['root', 'child'], label: 'read_file', text: 'needle',
+    },
+    {
+      id: 'c1', key: 'c1', role: 'context', channel: 'context', nodeKind: 'context',
+      label: 'Workspace instructions', text: 'needle',
+    },
+  ]
+  const matches = findMatches(channelDocuments, 'needle')
+  assert.deepEqual(matches.map(match => match.id), [
+    'a1:0',
+    'a1:reasoning:0',
+    't1:tool:root>child:0',
+    'c1:0',
+  ])
+  assert.deepEqual(matches.map(match => match.channel), ['text', 'reasoning', 'tool', 'context'])
+  assert.equal(matches[0].part, 'response')
+  assert.equal(matches[1].part, 'reasoning')
+  assert.equal(matches[2].callId, 'child')
+  assert.deepEqual(matches[2].callPath, ['root', 'child'])
+  assert.equal(matches[2].label, 'read_file')
+  assert.equal(matches[3].nodeKind, 'context')
+  assert.equal(matches[3].label, 'Workspace instructions')
+})
+
 test('single occurrences share the result matcher rules', () => {
   assert.deepEqual(findOccurrence('one two one', 'ONE', 1), { offset: 8, length: 3 })
   assert.equal(findOccurrence('one two one', 'one', 2), undefined)

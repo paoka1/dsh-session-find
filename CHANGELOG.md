@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-17
+
+### Added
+
+- A **Scope** menu in the find row between the match options and the result counter. It selects **Message text**, **Reasoning**, **Tools**, and **Context** independently. Message text remains the default for user and assistant replies; channels combine with case, whole-word, and regular-expression options, apply immediately, and survive while the header stays mounted.
+- Channel-aware document extraction for assistant reasoning, tool names, arguments, results, and errors (including nested program sub-calls), and visible Chat system prompts, context injections, and turn triggers. Rows whose Chat node has hidden visibility and hidden internal prompts are not indexed; presentation folds are searchable and are opened on navigation.
+- Result rows now show a channel badge and, when it adds information, a source label: user, assistant, tool name, context producer, or system.
+- Navigation opens the Chat folds that hide a match: the whole-Turn process control, process groups, intermediate replies, reasoning disclosures, tool and program disclosures (including omitted sub-call lists), and context, system-prompt, and turn-trigger disclosures. Opened folds stay open, focus returns to the find UI, genuine outside interaction during the reveal cancels that jump, a delayed status reports that folded content is being revealed, and the existing unavailable notice appears if the target still cannot be revealed.
+- **Stop** while older history is loading automatically, and **Continue** after opting out for the current query. Stop ends future page requests; a page already in flight is allowed to finish. Changing the query re-enables automatic loading, and **Retry** clears the opt-out.
+- Channel extraction tests for reasoning, tools with nested calls and metadata, and context/system-prompt nodes.
+
+### Changed
+
+- The no-scope state now shows an explicit "Select at least one search scope" prompt in the panel as well as in the results region.
+- The result counter, snippets, active-result tracking, and active selection preservation now use channel-safe document ids and metadata.
+- The find panel is capped at 480 px and moves its fixed controls below the query input at container widths of 440 px or less.
+- Scope supports keyboard opening with focus on its first checkbox and Escape-first collapse; the non-default Scope state has a background cue, and the history action and scope-reset controls have larger hit areas.
+- Retry and Continue appear only while the query is non-empty and valid.
+- Redundant source labels are omitted when they would only repeat the channel badge.
+- The README, roadmap, and architecture document the scope menu, channel extraction, fold reveal, history opt-out, and the keyboard, width, and feedback refinements.
+
+### Fixed
+
+- Matches with the same text offset in different channels of one Chat node no longer share a result id.
+- Changing the scope keeps the current match when its channel remains selected; if the active match leaves the scope, navigation returns to the first available match.
+
 ## [0.2.2] - 2026-12-17
 
 ### Added

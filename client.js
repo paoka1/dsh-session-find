@@ -8,11 +8,24 @@ window.__ModuleLoader__.load({
 const __m0 = (() => {
 
 /**
+ * Searchable conversation content channels.
+ *
+ * The order is the order used by the scope summary and the scope menu. The
+ * default stays message prose so existing find behavior is unchanged.
+ */
+const SEARCH_CHANNELS = ['text', 'reasoning', 'tool', 'context']
+
+/** Channels searched when a caller does not supply a selection. */
+const DEFAULT_SEARCH_CHANNELS = ['text']
+  return { SEARCH_CHANNELS, DEFAULT_SEARCH_CHANNELS }
+})()
+const __m1 = (() => {
+  const { DEFAULT_SEARCH_CHANNELS, SEARCH_CHANNELS } = __m0;
+/**
  * Turn a Chat target snapshot into the plain documents the search core accepts.
  *
- * Version 0.1 searches only visible user and assistant prose. Reasoning blocks
- * and tool calls stay out of the extracted text by design; the channel filters
- * planned in docs/ROADMAP.md extend this module, not the UI or the query engine.
+ * Each document belongs to one searchable channel. Message prose stays the
+ * default; callers opt into reasoning, tool, and context documents explicitly.
  */
 
 /**
@@ -48,13 +61,179 @@ function assistantText(blocks) {
 }
 
 /**
+ * Join assistant reasoning blocks while leaving reply text and tool calls out.
+ * @param blocks - ordered Chat AssistantBlock list.
+ * @returns joined reasoning, or the empty string when there is none.
+ */
+function assistantReasoning(blocks) {
+  if (!Array.isArray(blocks)) return ''
+  const parts = []
+  for (const block of blocks) {
+    if (block !== null && block !== undefined && block.kind === 'reasoning' && typeof block.text === 'string') {
+      parts.push(block.text)
+    }
+  }
+  return parts.join('\n\n')
+}
+
+/**
+ * Visible text carried by a context message. Ordinary context uses its text
+ * blocks; a tool-change context shows the added or removed tool names.
+ * @param data - Chat context or turn-trigger node data.
+ * @returns visible context text, or the empty string.
+ */
+function contextText(data) {
+  const content = data.content
+  const text = userText(content)
+  if (text.trim().length > 0) return text
+  if (!Array.isArray(content) || content.length === 0) return ''
+  const toolChange = content.every(block => block !== null && block !== undefined
+    && (block.type === 'tool-addition' || block.type === 'tool-removal'))
+  if (!toolChange) return ''
+  const names = []
+  for (const block of content) {
+    if (typeof block.toolName === 'string' && block.toolName.length > 0) names.push(block.toolName)
+  }
+  return names.join('\n')
+}
+
+/**
+ * Resolve a selected channel list to the known search channels.
+ * @param channels - caller selection, omitted to search message prose only.
+ * @returns a set of recognized channels.
+ */
+function selectedChannels(channels) {
+  if (!Array.isArray(channels)) return new Set(DEFAULT_SEARCH_CHANNELS)
+  return new Set(SEARCH_CHANNELS.filter(channel => channels.includes(channel)))
+}
+
+/**
+ * Name carried by a root or nested Tool call.
+ * @param block - Tool call lifecycle value.
+ * @returns the tool name, or an empty string.
+ */
+function toolName(block) {
+  const name = block.kind === 'tool-result' ? block.call?.name ?? block.name : block.name
+  return typeof name === 'string' ? name : ''
+}
+
+/**
+ * Raw arguments carried by a Tool call when they are available.
+ * @param block - Tool call lifecycle value.
+ * @returns argument text, or an empty string.
+ */
+function toolArguments(block) {
+  const args = block.kind === 'tool-result' ? block.call?.argsRaw : block.argsRaw
+  return typeof args === 'string' ? args : ''
+}
+
+/**
+ * Searchable text of a settled Tool result, including its error when present.
+ * @param block - Tool call lifecycle value.
+ * @returns result text, or an empty string for an unsettled call.
+ */
+function toolResult(block) {
+  if (block.kind !== 'tool-result') return ''
+  const parts = []
+  const content = userText(block.content)
+  if (content.trim().length > 0) parts.push(content)
+  if (block.isError) {
+    const error = block.error
+    const fields = []
+    if (typeof error?.name === 'string' && error.name.length > 0) fields.push(error.name)
+    if (typeof error?.code === 'string' && error.code.length > 0) fields.push(error.code)
+    if (typeof error?.reason === 'string' && error.reason.length > 0) fields.push(error.reason)
+    if (fields.length > 0) parts.push(fields.join(': '))
+  }
+  return parts.join('\n\n')
+}
+
+/**
+ * Visible text of a system-prompt row. An opaque prompt uses its rendered
+ * text; a section reading uses the notices and section text actually shown in
+ * that row.
+ * @param data - Chat system-prompt node data.
+ * @returns visible prompt text, or an empty string.
+ */
+function systemPromptText(data) {
+  const message = data.message
+  if (message !== null && message !== undefined && typeof message === 'object') {
+    const parts = []
+    if (Array.isArray(message.notices)) {
+      for (const notice of message.notices) {
+        if (typeof notice === 'string' && notice.trim().length > 0) parts.push(notice)
+      }
+    }
+    if (Array.isArray(message.changes)) {
+      for (const change of message.changes) {
+        if (change === null || change === undefined || typeof change !== 'object') continue
+        if (Array.isArray(change.notices)) {
+          for (const notice of change.notices) {
+            if (typeof notice === 'string' && notice.trim().length > 0) parts.push(notice)
+          }
+        }
+        if (typeof change.text === 'string' && change.text.trim().length > 0) parts.push(change.text)
+      }
+    }
+    return parts.join('\n\n')
+  }
+  return typeof data.text === 'string' ? data.text : ''
+}
+
+/**
+ * Append one document for every call in a Tool tree, in render order.
+ * @param node - Chat tool-call node.
+ * @param key - stable Chat node key.
+ * @param documents - output document list.
+ * @param parentPath - ancestor call identities.
+ * @returns nothing; call documents are appended.
+ */
+function collectToolDocuments(node, key, documents, parentPath) {
+  const root = node.data?.root
+  if (root === null || root === undefined || typeof root !== 'object') return
+  const walk = (block, ancestors, index) => {
+    if (block === null || block === undefined || typeof block !== 'object') return
+    const rawCallId = typeof block.callId === 'string' && block.callId.length > 0 ? block.callId : `#${index}`
+    const callPath = [...ancestors, rawCallId]
+    const name = toolName(block)
+    const text = [name, toolArguments(block), toolResult(block)]
+      .filter(part => part.trim().length > 0)
+      .join('\n\n')
+    if (text.length > 0) {
+      documents.push({
+        id: `${key}:tool:${callPath.join('>')}`,
+        key,
+        role: 'tool',
+        channel: 'tool',
+        nodeKind: 'tool-call',
+        callId: rawCallId,
+        callPath,
+        label: name.trim().length > 0 ? name : undefined,
+        text,
+        seq: node.anchorSeq,
+        turn: typeof block.turn === 'number' ? block.turn : undefined,
+        time: typeof block.time === 'number' ? block.time : undefined,
+      })
+    }
+    if (Array.isArray(block.subCalls)) {
+      for (let child = 0; child < block.subCalls.length; child += 1) {
+        walk(block.subCalls[child], callPath, child)
+      }
+    }
+  }
+  walk(root, parentPath, 0)
+}
+
+/**
  * Extract the searchable, visible conversation documents from a Chat snapshot.
  * @param chat - Chat target snapshot with `order` and a keyed `nodes.get`.
+ * @param channels - selected channel ids; omitted to search message prose only.
  * @returns documents in display order; empty when no usable snapshot exists.
  */
-function extractSearchDocuments(chat) {
+function extractSearchDocuments(chat, channels) {
   if (chat === null || chat === undefined || !Array.isArray(chat.order)) return []
   if (chat.nodes === null || chat.nodes === undefined || typeof chat.nodes.get !== 'function') return []
+  const selected = selectedChannels(channels)
   const documents = []
 
   for (const orderKey of chat.order) {
@@ -65,12 +244,15 @@ function extractSearchDocuments(chat) {
     if (typeof key !== 'string' || data === null || data === undefined || typeof data !== 'object') continue
 
     if (node.kind === 'user' || node.kind === 'steering') {
+      if (!selected.has('text')) continue
       const text = userText(data.content)
       if (text.trim().length === 0) continue
       documents.push({
         id: key,
         key,
         role: 'user',
+        channel: 'text',
+        nodeKind: node.kind,
         text,
         seq: data.seq,
         turn: undefined,
@@ -80,15 +262,78 @@ function extractSearchDocuments(chat) {
     }
 
     if (node.kind === 'assistant-step') {
-      const text = assistantText(data.blocks)
+      const candidates = []
+      if (selected.has('text')) {
+        const text = assistantText(data.blocks)
+        if (text.trim().length > 0) {
+          const first = data.blocks.findIndex(block =>
+            block !== null && block !== undefined && block.kind === 'text'
+            && typeof block.text === 'string' && block.text.trim().length > 0)
+          candidates.push({
+            index: first === -1 ? Number.POSITIVE_INFINITY : first,
+            document: {
+              id: key,
+              key,
+              role: 'assistant',
+              channel: 'text',
+              nodeKind: 'assistant-step',
+              part: 'response',
+              text,
+              seq: node.anchorSeq,
+              turn: data.turn,
+              time: data.time,
+            },
+          })
+        }
+      }
+      if (selected.has('reasoning')) {
+        const reasoning = assistantReasoning(data.blocks)
+        if (reasoning.trim().length > 0) {
+          const first = data.blocks.findIndex(block =>
+            block !== null && block !== undefined && block.kind === 'reasoning'
+            && typeof block.text === 'string' && block.text.trim().length > 0)
+          candidates.push({
+            index: first === -1 ? Number.POSITIVE_INFINITY : first,
+            document: {
+              id: `${key}:reasoning`,
+              key,
+              role: 'assistant',
+              channel: 'reasoning',
+              nodeKind: 'assistant-step',
+              part: 'reasoning',
+              text: reasoning,
+              seq: node.anchorSeq,
+              turn: data.turn,
+              time: data.time,
+            },
+          })
+        }
+      }
+      candidates.sort((left, right) => left.index - right.index)
+      for (const candidate of candidates) documents.push(candidate.document)
+      continue
+    }
+
+    if (node.kind === 'tool-call') {
+      if (selected.has('tool')) collectToolDocuments(node, key, documents, [])
+      continue
+    }
+
+    if (node.kind === 'context' || node.kind === 'turn-trigger' || node.kind === 'system-prompt') {
+      if (!selected.has('context')) continue
+      const text = node.kind === 'system-prompt' ? systemPromptText(data) : contextText(data)
       if (text.trim().length === 0) continue
+      const producerLabel = data.producer?.label
       documents.push({
         id: key,
         key,
-        role: 'assistant',
+        role: 'context',
+        channel: 'context',
+        nodeKind: node.kind,
+        label: typeof producerLabel === 'string' && producerLabel.length > 0 ? producerLabel : undefined,
         text,
         seq: node.anchorSeq,
-        turn: data.turn,
+        turn: undefined,
         time: data.time,
       })
     }
@@ -98,7 +343,7 @@ function extractSearchDocuments(chat) {
 }
   return { extractSearchDocuments }
 })()
-const __m1 = (() => {
+const __m2 = (() => {
 
 /**
  * Pure, framework-free search primitives.
@@ -231,10 +476,16 @@ function findMatches(documents, query, options = {}) {
       const length = found[0].length
       if (offset === undefined || length === 0) continue
       matches.push({
-        id: `${document.key}:${offset}`,
+        id: `${document.id ?? document.key}:${offset}`,
         key: document.key,
-        documentId: document.id,
+        documentId: document.id ?? document.key,
         role: document.role,
+        channel: document.channel,
+        nodeKind: document.nodeKind,
+        part: document.part,
+        callId: document.callId,
+        callPath: document.callPath,
+        label: document.label,
         seq: document.seq,
         turn: document.turn,
         time: document.time,
@@ -251,8 +502,8 @@ function findMatches(documents, query, options = {}) {
 }
   return { SNIPPET_BEFORE, SNIPPET_AFTER, escapeRegExp, makeSnippet, compileSearch, findOccurrence, findMatches }
 })()
-const __m2 = (() => {
-  const { findOccurrence } = __m1;
+const __m3 = (() => {
+  const { findOccurrence } = __m2;
 /**
  * DOM-side helpers for navigating and marking a match.
  *
@@ -336,35 +587,451 @@ function highlightOccurrence(root, query, occurrence, options, name) {
   if (supportsHighlights()) CSS.highlights.set(name, new Highlight(domRange))
   return domRange
 }
+  return { supportsHighlights, clearHighlight, highlightStyle, highlightOccurrence }
+})()
+const __m4 = (() => {
 
 /**
- * Find the rendered Chat row for a snapshot node key.
+ * DOM helpers that reveal folded Chat content before a match is positioned.
  *
- * The Chat target exposes `data-chat-node-key` on its row wrappers. Assistant
- * replies can have separate reasoning and response parts; navigation prefers
- * the response part so a prose match lands on the visible answer.
- *
- * @param root - conversation root containing the Chat rows.
- * @param key - stable Chat node key from the search document.
- * @returns the best matching visible row, or null when it is not rendered.
+ * The find bar only uses Chat's rendered row markers and native disclosure
+ * controls. It never injects markup or changes Chat's presentation settings.
  */
-function findChatNodeElement(root, key) {
-  const candidates = []
-  for (const element of root.querySelectorAll('[data-chat-node-key]')) {
-    if (element.getAttribute('data-chat-node-key') !== key) continue
-    if (element.closest('[hidden]') !== null) continue
-    if (element.getAttribute('data-turn-process-hidden') !== null) continue
-    if (element.getClientRects().length === 0) continue
-    candidates.push(element)
+
+/** Wait one animation frame, falling back to a task in a background page. */
+function nextFrame() {
+  if (typeof requestAnimationFrame === 'function') {
+    return new Promise(resolve => requestAnimationFrame(() => { resolve() }))
   }
-  if (candidates.length === 0) return null
-  return candidates.find(element => element.getAttribute('data-chat-group-part') === 'response')
-    ?? candidates.find(element => element.getAttribute('data-chat-group-part') === null)
-    ?? candidates[0]
+  return new Promise(resolve => { setTimeout(resolve, 0) })
 }
-  return { supportsHighlights, clearHighlight, highlightStyle, highlightOccurrence, findChatNodeElement }
+
+/** Wait for React to commit the state changes caused by a disclosure click. */
+async function settle() {
+  await nextFrame()
+  await nextFrame()
+}
+
+/**
+ * Whether a row is currently withheld by a Chat fold, a closing fold, a
+ * CSS-hidden ancestor, or a zero-layout state.
+ * @param element - rendered Chat row or target element.
+ * @returns true when the element has no usable rendered geometry.
+ */
+function isHidden(element) {
+  if (element === null || element === undefined) return true
+  if (element.closest('[hidden]') !== null) return true
+  if (element.closest('[data-chat-motion="collapse"]') !== null) return true
+  if (element.closest('[data-turn-process-hidden]') !== null) return true
+  return element.getClientRects().length === 0
+}
+
+/**
+ * Activate a disclosure without keeping focus on Chat's control.
+ * @param control - clickable disclosure element or button.
+ * @returns whether a control was clicked.
+ */
+function clickWithoutFocusTheft(control) {
+  if (control === null || control === undefined) return false
+  const previous = document.activeElement
+  control.click()
+  const active = document.activeElement
+  if (active !== previous && control.contains(active)) {
+    if (previous instanceof HTMLElement && previous.isConnected && previous !== document.body) {
+      previous.focus({ preventScroll: true })
+    } else {
+      control.blur()
+    }
+  }
+  return true
+}
+
+/**
+ * All Chat rows for a match's node key, including rows still hidden by folds.
+ * @param root - conversation root.
+ * @param match - search match carrying key and node kind.
+ * @returns matching row elements in document order.
+ */
+function rowsForMatch(root, match) {
+  if (root === null || root === undefined || match === null || match === undefined) return []
+  if (typeof match.key !== 'string') return []
+  const rows = []
+  for (const row of root.querySelectorAll('[data-chat-node-key]')) {
+    if (row.getAttribute('data-chat-node-key') !== match.key) continue
+    const kind = row.getAttribute('data-chat-flow-kind')
+    if (typeof match.nodeKind === 'string' && kind !== null && kind !== match.nodeKind) continue
+    rows.push(row)
+  }
+  const owned = rows.filter(row => row.closest('[data-conversation-session]') === root)
+  return owned.length > 0 ? owned : rows
+}
+
+/**
+ * Pick the Chat row for a match, preferring the channel's group part.
+ * @param root - conversation root.
+ * @param match - search match with key, part, and node kind.
+ * @returns the preferred row, including hidden rows, or null.
+ */
+function findMatchRow(root, match) {
+  const rows = rowsForMatch(root, match)
+  if (rows.length === 0) return null
+  if (match.part === 'reasoning' || match.part === 'response') {
+    const exact = rows.filter(row => row.getAttribute('data-chat-group-part') === match.part)
+    if (exact.length > 0) return exact.find(row => !isHidden(row)) ?? exact[0]
+    const unsplit = rows.filter(row => row.getAttribute('data-chat-group-part') === null)
+    if (unsplit.length > 0) return unsplit.find(row => !isHidden(row)) ?? unsplit[0]
+  }
+  return rows.find(row => !isHidden(row)) ?? rows[0]
+}
+
+/**
+ * Resolve the Turn number belonging to a Chat row.
+ * @param row - Chat row.
+ * @param match - search match fallback metadata.
+ * @returns the Turn number as a string, or null.
+ */
+function turnFor(row, match) {
+  const own = row.getAttribute('data-chat-turn')
+  if (own !== null && own.length > 0) return own
+  const ancestor = row.closest('[data-chat-turn]')
+  if (ancestor !== null) return ancestor.getAttribute('data-chat-turn')
+  return match.turn === null || match.turn === undefined ? null : String(match.turn)
+}
+
+/**
+ * Open the whole-Turn process disclosure when it is closed.
+ * @param root - conversation root.
+ * @param row - target Chat row.
+ * @param match - search match metadata.
+ * @returns whether a control was clicked.
+ */
+function openWholeTurn(root, row, match) {
+  const turn = turnFor(row, match)
+  if (turn === null) return false
+  const flow = row.closest('[data-slot="conversation.chat.flow"]')
+  const scope = flow ?? root
+  for (const button of scope.querySelectorAll('button[data-turn-process]')) {
+    if (flow !== null && button.closest('[data-slot="conversation.chat.flow"]') !== flow) continue
+    if (button.getAttribute('data-turn-process') !== turn) continue
+    if (button.disabled === true || button.getAttribute('aria-expanded') !== 'false') return false
+    return clickWithoutFocusTheft(button)
+  }
+  return false
+}
+
+/**
+ * Open the nearest closed process group above a row, walking outward through
+ * nested groups.
+ * @param row - target Chat row.
+ * @returns whether a group header was clicked.
+ */
+function openGroupAncestor(row) {
+  let group = row.closest('[data-chat-group-key]')
+  while (group !== null) {
+    const header = group.querySelector(':scope > div:first-child')
+    const button = header === null ? null : header.querySelector('button[aria-controls]')
+    if (button !== null && button.getAttribute('aria-expanded') === 'false') {
+      return clickWithoutFocusTheft(button)
+    }
+    group = group.parentElement?.closest('[data-chat-group-key]') ?? null
+  }
+  return false
+}
+
+/**
+ * Open the disclosure that belongs to the supplied element, ignoring any
+ * nested disclosures inside its content.
+ * @param container - Chat row, reasoning row, Tool row, or Program row.
+ * @returns whether its own closed disclosure was clicked.
+ */
+function openOwnDisclosure(container) {
+  if (container === null || container === undefined) return false
+  const header = container.querySelector('[data-disclosure-header]')
+  if (header === null) return false
+  const row = header.querySelector('[data-disclosure-row][aria-expanded="false"]')
+  if (row !== null) return clickWithoutFocusTheft(row)
+  const button = header.querySelector('button[aria-expanded="false"]')
+  return button === null ? false : clickWithoutFocusTheft(button)
+}
+
+/**
+ * Find a call element by its durable call id.
+ * @param container - subtree to search.
+ * @param callId - Tool call identity.
+ * @returns the call row or null.
+ */
+function findCallElement(container, callId) {
+  if (typeof callId !== 'string' || callId.length === 0) return null
+  for (const element of container.querySelectorAll('[data-chat-call-id]')) {
+    if (element.getAttribute('data-chat-call-id') === callId) return element
+  }
+  return null
+}
+
+/**
+ * Find an element inside a call whose nearest owning call is the supplied call.
+ * @param callElement - one Tool call row.
+ * @param selector - marker belonging to the call itself.
+ * @returns the owned element, or null.
+ */
+function findOwnedInCall(callElement, selector) {
+  if (callElement.matches(selector)) return callElement
+  for (const element of callElement.querySelectorAll(selector)) {
+    if (element.closest('[data-chat-call-id]') === callElement) return element
+  }
+  return null
+}
+
+/**
+ * Find the ProgramCallRow owned by one call (code tools only).
+ * @param callElement - one Tool call row.
+ * @returns the owned ProgramCallRow, or null.
+ */
+function findOwnProgram(callElement) {
+  return findOwnedInCall(callElement, '[data-program-call]')
+}
+
+/**
+ * Find the ToolRow rendered for one call, excluding nested child calls.
+ * @param callElement - one Tool call row.
+ * @returns the owned ToolRow, or null.
+ */
+function findOwnTool(callElement) {
+  return findOwnedInCall(callElement, '[data-tool]')
+}
+
+/**
+ * Find the omission control for one call's direct sub-call list.
+ * @param callElement - one Tool call row.
+ * @returns the owned omission control, or null.
+ */
+function findOwnOmission(callElement) {
+  for (const element of callElement.querySelectorAll('[data-subcalls-omitted]')) {
+    if (element.closest('[data-chat-call-id]') === callElement) return element
+  }
+  return null
+}
+
+/**
+ * Complete call path for a Tool match.
+ * @param match - search match carrying call metadata.
+ * @returns root-to-target call ids.
+ */
+function toolPath(match) {
+  if (Array.isArray(match.callPath)) {
+    const path = match.callPath.filter(id => typeof id === 'string' && id.length > 0)
+    if (path.length > 0) return path
+  }
+  return typeof match.callId === 'string' && match.callId.length > 0 ? [match.callId] : []
+}
+
+/**
+ * Open the Program rows and omitted sub-call lists needed to reach a Tool call.
+ * @param row - the Chat row that owns the Tool tree.
+ * @param match - Tool search match.
+ * @param isCancelled - cancellation probe.
+ * @returns the target element and whether any fold was opened.
+ */
+async function openToolMatch(row, match, isCancelled) {
+  const path = toolPath(match)
+  if (path.length === 0) return { target: row, revealed: false }
+  let revealed = false
+  let current = null
+
+  for (let index = 0; index < path.length; index += 1) {
+    if (isCancelled()) return { target: null, revealed }
+    const callId = path[index]
+    let call = findCallElement(row, callId)
+    if (call === null && index > 0) {
+      const parent = findCallElement(row, path[index - 1])
+      if (parent !== null) {
+        const program = findOwnProgram(parent)
+        if (program !== null && openOwnDisclosure(program)) {
+          revealed = true
+          await settle()
+          if (isCancelled()) return { target: null, revealed }
+        }
+        for (let omitted = 0; omitted < 24 && call === null; omitted += 1) {
+          call = findCallElement(row, callId)
+          if (call !== null) break
+          const omission = findOwnOmission(parent)
+          if (omission === null) break
+          clickWithoutFocusTheft(omission)
+          revealed = true
+          await settle()
+          if (isCancelled()) return { target: null, revealed }
+        }
+      }
+    }
+    if (call === null) return { target: null, revealed }
+    current = call
+    if (index < path.length - 1) {
+      const program = findOwnProgram(call)
+      if (program !== null && openOwnDisclosure(program)) {
+        revealed = true
+        await settle()
+      }
+    }
+  }
+
+  if (current === null) return { target: null, revealed }
+  const program = findOwnProgram(current)
+  if (program !== null && openOwnDisclosure(program)) {
+    revealed = true
+    await settle()
+  }
+  if (isCancelled()) return { target: null, revealed }
+  const tool = findOwnTool(current)
+  if (tool !== null && openOwnDisclosure(tool)) {
+    revealed = true
+    await settle()
+  }
+  return { target: tool ?? current, revealed }
+}
+
+/**
+ * Wait for the target's layout to stop changing after folds open.
+ * @param element - target row or Tool row.
+ * @param isCancelled - cancellation probe.
+ * @returns nothing; gives up after 600 ms.
+ */
+async function waitForStableTarget(element, isCancelled) {
+  if (element === null || element === undefined) return
+  const started = performance.now()
+  let previous = null
+  let stable = 0
+  while (!isCancelled()) {
+    const rect = element.getBoundingClientRect()
+    if (rect.width > 0 && rect.height > 0) {
+      if (previous !== null
+        && Math.abs(previous.top - rect.top) <= 0.5
+        && Math.abs(previous.height - rect.height) <= 0.5) {
+        stable += 1
+      } else {
+        stable = 0
+      }
+      previous = rect
+      if (stable >= 2) return
+    }
+    if (performance.now() - started > 600) return
+    await nextFrame()
+  }
+}
+
+/**
+ * Wait for Chat's shared fold motion to clear above the target.
+ * @param element - target row or Tool row.
+ * @param isCancelled - cancellation probe.
+ * @returns nothing; gives up after 800 ms.
+ */
+async function waitForFoldMotion(element, isCancelled) {
+  if (element.closest('[data-chat-motion]') === null) return
+  const started = performance.now()
+  while (!isCancelled()) {
+    if (element.closest('[data-chat-motion]') === null) return
+    if (performance.now() - started > 800) return
+    await nextFrame()
+  }
+}
+
+/**
+ * Resolve the already-revealed target used by repeated scroll positioning.
+ * @param root - conversation root.
+ * @param match - search match.
+ * @returns the current target element, or null.
+ */
+function resolveRevealedTarget(root, match) {
+  const row = findMatchRow(root, match)
+  if (row === null) return null
+  if (match.channel !== 'tool') return row
+  const path = toolPath(match)
+  if (path.length === 0) return row
+  const call = findCallElement(row, path[path.length - 1])
+  if (call === null) return row
+  return findOwnTool(call) ?? call
+}
+
+/**
+ * Reveal a match's Chat row and channel-specific inner disclosures.
+ * @param root - conversation root.
+ * @param match - search match.
+ * @param options - cancellation probe supplied by the find bar.
+ * @returns the visible target element, or null when it cannot be revealed.
+ */
+async function revealMatchTarget(root, match, { isCancelled = () => false } = {}) {
+  if (root === null || root === undefined) return null
+  let revealed = false
+  let forceTurn = match.channel === 'reasoning'
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    if (isCancelled()) return null
+    const row = findMatchRow(root, match)
+    if (row === null) return null
+    let acted = false
+    if (forceTurn) {
+      forceTurn = false
+      if (openWholeTurn(root, row, match)) {
+        revealed = true
+        acted = true
+        await settle()
+      }
+    }
+    if (!acted && isHidden(row)) {
+      if (openWholeTurn(root, row, match) || openGroupAncestor(row)) {
+        revealed = true
+        acted = true
+        await settle()
+      }
+    }
+    if (!acted) break
+  }
+
+  let row = findMatchRow(root, match)
+  if (row === null || isHidden(row)) return null
+  let target = row
+
+  if (match.channel === 'context') {
+    if (match.nodeKind === 'turn-trigger') {
+      const button = row.querySelector('[data-turn-trigger] button[aria-expanded="false"]')
+      if (button !== null) {
+        if (clickWithoutFocusTheft(button)) {
+          revealed = true
+          await settle()
+        }
+      }
+    } else if (openOwnDisclosure(row)) {
+      revealed = true
+      await settle()
+    }
+  } else if (match.channel === 'reasoning') {
+    for (const think of row.querySelectorAll('[data-variant="think"]')) {
+      if (isCancelled()) return null
+      if (openOwnDisclosure(think)) {
+        revealed = true
+        await settle()
+      }
+    }
+  } else if (match.channel === 'tool') {
+    const opened = await openToolMatch(row, match, isCancelled)
+    if (opened.target === null) return null
+    target = opened.target
+    revealed = revealed || opened.revealed
+  }
+
+  if (isCancelled()) return null
+  const hasMotion = target.closest('[data-chat-motion]') !== null
+  if (revealed || hasMotion) {
+    await waitForFoldMotion(target, isCancelled)
+    await waitForStableTarget(target, isCancelled)
+  }
+  if (isCancelled()) return null
+  const current = resolveRevealedTarget(root, match) ?? target
+  if (isHidden(current)) return null
+  return current
+}
+  return { findMatchRow, resolveRevealedTarget, revealMatchTarget }
 })()
-const __m3 = (() => {
+const __m5 = (() => {
 
 /**
  * Conversation scroll positioning for the current find match.
@@ -545,7 +1212,7 @@ function pinMatchScroll({ root, reapply, timeoutMs = 1500 }) {
 }
   return { SAFE_BAND_PADDING, MIN_SAFE_BAND_HEIGHT, computeSafeBand, scrollTopForCenter, scrollMatchIntoView, pinMatchScroll }
 })()
-const __m4 = (() => {
+const __m6 = (() => {
 
 /**
  * Resolve the active result after the match list changes.
@@ -569,7 +1236,7 @@ function resolveActiveIndex(matches, activeId, fallbackIndex) {
 }
   return { resolveActiveIndex }
 })()
-const __m5 = (() => {
+const __m7 = (() => {
 
 /**
  * Styles for the header trigger and the portaled find panel.
@@ -616,7 +1283,7 @@ const FIND_STYLES = `
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  width: min(420px, calc(100vw - 16px));
+  width: min(480px, calc(100vw - 16px));
   container-type: inline-size;
   overflow: hidden;
   border: 1px solid var(--dsw-alias-border-l2);
@@ -785,6 +1452,52 @@ const FIND_STYLES = `
   flex: none;
 }
 
+.dsf-scope-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  height: 28px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.dsf-scope-toggle:focus-visible {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 0;
+}
+
+.dsf-scope-toggle[aria-expanded='true'] {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.dsf-scope-toggle[data-active='true'] {
+  color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent);
+}
+
+@media (hover: hover) {
+  .dsf-scope-toggle:hover {
+    color: var(--dsw-alias-label-primary);
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.dsf-scope-toggle svg {
+  flex: none;
+}
+
 .dsf-icon-button {
   display: inline-flex;
   flex: none;
@@ -829,6 +1542,94 @@ const FIND_STYLES = `
   border-top: 1px solid var(--dsw-alias-border-l1);
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
+.dsf-scope {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(40vh, 260px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 6px 8px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
+.dsf-scope-title {
+  padding: 1px 5px 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.dsf-scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .dsf-scope-option:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.dsf-scope-checkbox {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--dsw-alias-state-business-primary);
+}
+
+.dsf-scope-checkbox:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.dsf-scope-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.dsf-scope-name {
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.dsf-scope-description {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.dsf-scope-reset {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  margin: 2px 5px 0;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--dsw-alias-state-business-primary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dsf-scope-reset:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
 }
 
 .dsf-empty {
@@ -904,8 +1705,24 @@ const FIND_STYLES = `
   box-shadow: inset 2px 0 0 var(--dsw-alias-state-business-primary);
 }
 
+.dsf-channel {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
 .dsf-role {
   flex: none;
+  max-width: 130px;
+  overflow: hidden;
   padding: 1px 6px;
   border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 999px;
@@ -914,6 +1731,7 @@ const FIND_STYLES = `
   font-size: 11px;
   line-height: 16px;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .dsf-snippet {
@@ -948,9 +1766,12 @@ const FIND_STYLES = `
   line-height: 16px;
 }
 
-.dsf-retry-button {
-  margin-inline-start: 6px;
-  padding: 0;
+.dsf-footer-action {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  margin-inline-start: 2px;
+  padding: 0 4px;
   border: 0;
   border-radius: 3px;
   background: transparent;
@@ -962,18 +1783,18 @@ const FIND_STYLES = `
   text-underline-offset: 2px;
 }
 
-.dsf-retry-button:focus-visible {
+.dsf-footer-action:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
 }
 
 @media (hover: hover) {
-  .dsf-retry-button:hover {
+  .dsf-footer-action:hover {
     text-decoration-thickness: 2px;
   }
 }
 
-@container (max-width: 380px) {
+@container (max-width: 440px) {
   .dsf-search-row {
     flex-wrap: wrap;
     row-gap: 4px;
@@ -986,15 +1807,17 @@ const FIND_STYLES = `
 `
   return { FIND_STYLES }
 })()
-const __m6 = (() => {
+const __m8 = (() => {
   const React = __reactDefault;
   const { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = __react;
-  const { extractSearchDocuments } = __m0;
-  const { compileSearch, findMatches } = __m1;
-  const { clearHighlight, findChatNodeElement, highlightOccurrence, highlightStyle } = __m2;
-  const { pinMatchScroll, scrollMatchIntoView } = __m3;
-  const { resolveActiveIndex } = __m4;
-  const { FIND_STYLES } = __m5;
+  const { DEFAULT_SEARCH_CHANNELS, SEARCH_CHANNELS } = __m0;
+  const { extractSearchDocuments } = __m1;
+  const { compileSearch, findMatches } = __m2;
+  const { clearHighlight, highlightOccurrence, highlightStyle } = __m3;
+  const { findMatchRow, resolveRevealedTarget, revealMatchTarget } = __m4;
+  const { pinMatchScroll, scrollMatchIntoView } = __m5;
+  const { resolveActiveIndex } = __m6;
+  const { FIND_STYLES } = __m7;
 /**
  * React find bar for one Session header.
  *
@@ -1035,21 +1858,6 @@ function conversationRoots(trigger, sessionId) {
     if (root.getAttribute('data-conversation-session') === sessionId) roots.push(root)
   }
   return roots
-}
-
-/**
- * Find the visible Chat row for a match across the Session's mounted roots.
- * @param trigger - this entry's trigger button.
- * @param sessionId - Session identity used by the header.
- * @param key - stable Chat node key.
- * @returns the owning root and target row, or null.
- */
-function findConversationTarget(trigger, sessionId, key) {
-  for (const root of conversationRoots(trigger, sessionId)) {
-    const target = findChatNodeElement(root, key)
-    if (target !== null) return { root, target }
-  }
-  return null
 }
 
 /**
@@ -1159,6 +1967,58 @@ function OptionToggle({ label, pressed, invalid, onClick, children }) {
 }
 
 /**
+ * Human summary of the selected search channels.
+ * @param channels - selected channel ids.
+ * @param t - localized translate seat.
+ * @returns a compact channel summary.
+ */
+function channelSummary(channels, t) {
+  const selected = SEARCH_CHANNELS.filter(channel => channels.includes(channel))
+  if (selected.length === 0) return t('scope.none')
+  if (selected.length === SEARCH_CHANNELS.length) return t('scope.all')
+  return selected.map(channel => t(`channel.${channel}`)).join(' + ')
+}
+
+/**
+ * Source label shown beside a result's channel chip.
+ * @param match - one search match.
+ * @param t - localized translate seat.
+ * @returns a source label that adds information, or null when the channel
+ *   badge already says all that is known.
+ */
+function matchSourceLabel(match, t) {
+  if (match.channel === 'tool') {
+    return typeof match.label === 'string' && match.label.length > 0 ? match.label : null
+  }
+  if (match.channel === 'context') {
+    if (typeof match.label === 'string' && match.label.length > 0) return match.label
+    return match.nodeKind === 'system-prompt' ? t('role.system') : null
+  }
+  return match.role === 'assistant' ? t('role.assistant') : t('role.user')
+}
+
+/**
+ * Cancel a pending jump on genuine outside interaction, but not on the find
+ * panel's own controls or typing.
+ * @param cancel - callback that invalidates the current jump.
+ * @returns cleanup for the installed listeners.
+ */
+function listenForUserCancel(cancel) {
+  const listener = (event) => {
+    const target = event.target
+    if (target instanceof Element
+      && (target.closest('[data-dsh-session-find]') !== null
+        || target.closest('[data-dsh-session-find-trigger]') !== null)) return
+    cancel()
+  }
+  const types = ['pointerdown', 'wheel', 'touchstart', 'keydown']
+  for (const type of types) window.addEventListener(type, listener, { capture: true, passive: true })
+  return () => {
+    for (const type of types) window.removeEventListener(type, listener, true)
+  }
+}
+
+/**
  * Header trigger and its portaled find panel.
  * @param props - Session slot props, localized translate seat, and this entry's host store.
  * @returns the trigger button plus an optional panel.
@@ -1177,11 +2037,14 @@ function FindTrigger(props) {
   const loading = useSession(snapshot => snapshot.openState === 'cold' || snapshot.openState === 'loading')
   const failed = useSession(snapshot => snapshot.openState === 'error')
   const historyLoadStatus = useSession(snapshot => snapshot.historyLoadStatus)
-  const documents = useMemo(() => extractSearchDocuments(chat), [chat])
   const [query, setQuery] = useState('')
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [wholeWord, setWholeWord] = useState(false)
   const [regex, setRegex] = useState(false)
+  const [channels, setChannels] = useState(() => [...DEFAULT_SEARCH_CHANNELS])
+  const [scopeOpen, setScopeOpen] = useState(false)
+  const [historyStoppedQuery, setHistoryStoppedQuery] = useState(null)
+  const [revealing, setRevealing] = useState(false)
   const [composing, setComposing] = useState(false)
   const [historyReadyQuery, setHistoryReadyQuery] = useState(null)
   const [activeIndex, setActiveIndex] = useState(0)
@@ -1191,12 +2054,16 @@ function FindTrigger(props) {
   const inputRef = useRef(null)
   const listRef = useRef(null)
   const panelRef = useRef(null)
+  const scopeRef = useRef(null)
+  const scopeButtonRef = useRef(null)
   const liveTimerRef = useRef(undefined)
+  const revealFeedbackTimerRef = useRef(undefined)
   const composingRef = useRef(false)
   const lastFocusRequestRef = useRef(-1)
   const lastOpenRequestRef = useRef(-1)
   const previousFocusRef = useRef(null)
   const wasOpenRef = useRef(false)
+  const documents = useMemo(() => extractSearchDocuments(chat, channels), [chat, channels])
   const searchOptions = useMemo(() => ({ caseSensitive, wholeWord, regex }), [caseSensitive, wholeWord, regex])
   const search = useMemo(() => {
     if (query.length === 0) return { matches: [], error: null }
@@ -1209,6 +2076,7 @@ function FindTrigger(props) {
   const safeIndex = matches.length === 0 ? 0 : Math.min(activeIndex, matches.length - 1)
   const autoLoadHistory = open && historyReadyQuery === query && searchError === null && !composing
     && query.length > 0 && hasMore && !loading && !failed && typeof loadOlder === 'function'
+    && historyStoppedQuery !== query
   const closeHost = useCallback(() => { host.close() }, [host])
   const requestOlderHistory = useCallback(() => {
     if (typeof loadOlder !== 'function') return
@@ -1219,6 +2087,7 @@ function FindTrigger(props) {
   const highlightName = `dsf-${rawId.replace(/[^A-Za-z0-9_-]/g, '')}`
   const panelId = `${highlightName}-panel`
   const resultsId = `${highlightName}-results`
+  const scopeId = `${highlightName}-scope`
   const errorNoticeId = `${highlightName}-error`
   const queryRef = useRef(query)
   const matchesRef = useRef(matches)
@@ -1227,10 +2096,23 @@ function FindTrigger(props) {
   const activeMatchIdRef = useRef(null)
   const pendingInitialJumpRef = useRef(false)
   const scrollPinRef = useRef(null)
+  const jumpTokenRef = useRef(0)
   const releaseScrollPin = useCallback(() => {
     scrollPinRef.current?.()
     scrollPinRef.current = null
   }, [])
+  const cancelRevealFeedback = useCallback(() => {
+    if (revealFeedbackTimerRef.current !== undefined) {
+      window.clearTimeout(revealFeedbackTimerRef.current)
+      revealFeedbackTimerRef.current = undefined
+    }
+    setRevealing(false)
+  }, [])
+  const cancelJump = useCallback(() => {
+    jumpTokenRef.current += 1
+    releaseScrollPin()
+    cancelRevealFeedback()
+  }, [cancelRevealFeedback, releaseScrollPin])
   const clearLiveJump = useCallback(() => {
     if (liveTimerRef.current !== undefined) {
       window.clearTimeout(liveTimerRef.current)
@@ -1266,9 +2148,9 @@ function FindTrigger(props) {
 
   useEffect(() => () => {
     clearHighlight(highlightName)
-    releaseScrollPin()
+    cancelJump()
     clearLiveJump()
-  }, [clearLiveJump, highlightName, releaseScrollPin])
+  }, [cancelJump, clearLiveJump, highlightName])
 
   useEffect(() => {
     if (open) return
@@ -1277,30 +2159,25 @@ function FindTrigger(props) {
     pendingInitialJumpRef.current = false
     setJumpFailed(false)
     setResultsOpen(false)
+    setScopeOpen(false)
     clearHighlight(highlightName)
-    releaseScrollPin()
+    cancelJump()
     clearLiveJump()
-  }, [clearLiveJump, open, highlightName, releaseScrollPin])
+  }, [cancelJump, clearLiveJump, open, highlightName])
 
-  const jumpToMatch = useCallback((match, forQuery) => {
-    releaseScrollPin()
-    clearHighlight(highlightName)
-    const located = findConversationTarget(triggerRef.current, sessionId, match.key)
-    if (located === null) return false
-    const { root, target } = located
-    const range = highlightOccurrence(target, forQuery, match.occurrence, optionsRef.current, highlightName)
-    const positioned = scrollMatchIntoView({
-      root,
-      trigger: triggerRef.current,
-      target,
-      range,
-      panel: panelRef.current,
-    })
-    if (!positioned) return false
+  const findRootForMatch = useCallback((match) => {
+    for (const root of conversationRoots(triggerRef.current, sessionId)) {
+      if (findMatchRow(root, match) !== null) return root
+    }
+    return null
+  }, [sessionId])
+
+  const installMatchPin = useCallback((root, match, forQuery, token) => {
     scrollPinRef.current = pinMatchScroll({
       root,
       reapply: () => {
-        const againTarget = findChatNodeElement(root, match.key)
+        if (token !== jumpTokenRef.current) return false
+        const againTarget = resolveRevealedTarget(root, match)
         if (againTarget === null) return false
         const againRange = highlightOccurrence(
           againTarget,
@@ -1318,8 +2195,59 @@ function FindTrigger(props) {
         })
       },
     })
-    return true
-  }, [highlightName, releaseScrollPin, sessionId])
+  }, [highlightName])
+
+  const jumpToMatch = useCallback(async (match, forQuery) => {
+    cancelRevealFeedback()
+    releaseScrollPin()
+    clearHighlight(highlightName)
+    setJumpFailed(false)
+    const token = ++jumpTokenRef.current
+    const root = findRootForMatch(match)
+    if (root === null) {
+      setJumpFailed(true)
+      return
+    }
+    const feedbackTimer = window.setTimeout(() => {
+      revealFeedbackTimerRef.current = undefined
+      if (token === jumpTokenRef.current) setRevealing(true)
+    }, 180)
+    revealFeedbackTimerRef.current = feedbackTimer
+    const stopListening = listenForUserCancel(cancelJump)
+    try {
+      const target = await revealMatchTarget(root, match, {
+        isCancelled: () => token !== jumpTokenRef.current,
+      })
+      if (token !== jumpTokenRef.current) return
+      if (target === null) {
+        setJumpFailed(true)
+        return
+      }
+      const range = highlightOccurrence(
+        target,
+        forQuery,
+        match.occurrence,
+        optionsRef.current,
+        highlightName,
+      )
+      const positioned = scrollMatchIntoView({
+        root,
+        trigger: triggerRef.current,
+        target,
+        range,
+        panel: panelRef.current,
+      })
+      if (token !== jumpTokenRef.current) return
+      setJumpFailed(!positioned)
+      if (!positioned) return
+      installMatchPin(root, match, forQuery, token)
+    } finally {
+      window.clearTimeout(feedbackTimer)
+      if (revealFeedbackTimerRef.current === feedbackTimer) revealFeedbackTimerRef.current = undefined
+      if (token === jumpTokenRef.current) setRevealing(false)
+      stopListening()
+    }
+  }, [cancelJump, cancelRevealFeedback, findRootForMatch, highlightName, installMatchPin, releaseScrollPin])
 
   const goTo = useCallback((index) => {
     // A manual jump supersedes a pending live jump; otherwise a fast Enter or
@@ -1332,9 +2260,8 @@ function FindTrigger(props) {
     }
     pendingInitialJumpRef.current = false
     activeMatchIdRef.current = match.id
-    const jumped = jumpToMatch(match, queryRef.current)
-    setJumpFailed(!jumped)
-    return jumped
+    void jumpToMatch(match, queryRef.current)
+    return true
   }, [clearLiveJump, jumpToMatch])
 
   const step = useCallback((delta) => {
@@ -1369,7 +2296,8 @@ function FindTrigger(props) {
   }, [clearLiveJump, goTo, open])
 
   const changeQuery = useCallback((next) => {
-    releaseScrollPin()
+    cancelJump()
+    setHistoryStoppedQuery(null)
     queryRef.current = next
     activeIndexRef.current = 0
     activeMatchIdRef.current = null
@@ -1380,10 +2308,10 @@ function FindTrigger(props) {
     if (next.length === 0) setResultsOpen(false)
     clearHighlight(highlightName)
     scheduleLiveJump(next)
-  }, [highlightName, releaseScrollPin, scheduleLiveJump])
+  }, [cancelJump, highlightName, scheduleLiveJump])
 
   const toggleOption = (option) => {
-    releaseScrollPin()
+    cancelJump()
     if (option === 'caseSensitive') setCaseSensitive(value => !value)
     else if (option === 'wholeWord') setWholeWord(value => !value)
     else setRegex(value => !value)
@@ -1396,6 +2324,68 @@ function FindTrigger(props) {
     scheduleLiveJump(queryRef.current)
   }
 
+  const applyChannels = (next) => {
+    if (next.length === channels.length && next.every((channel, index) => channel === channels[index])) return
+    const active = matchesRef.current[activeIndexRef.current]
+    setChannels(next)
+    if (active !== undefined && next.includes(active.channel)) return
+    cancelJump()
+    activeMatchIdRef.current = null
+    pendingInitialJumpRef.current = false
+    activeIndexRef.current = 0
+    setActiveIndex(0)
+    setJumpFailed(false)
+    clearHighlight(highlightName)
+    scheduleLiveJump(queryRef.current)
+  }
+
+  const toggleChannel = (channel) => {
+    const next = channels.includes(channel)
+      ? channels.filter(value => value !== channel)
+      : SEARCH_CHANNELS.filter(value => channels.includes(value) || value === channel)
+    applyChannels(next)
+  }
+
+  const resetChannels = () => {
+    applyChannels([...DEFAULT_SEARCH_CHANNELS])
+  }
+
+  const toggleScope = (event) => {
+    const next = !scopeOpen
+    const active = document.activeElement
+    const focusWasInside = next === false && scopeRef.current !== null
+      && active !== null && scopeRef.current.contains(active)
+    setScopeOpen(next)
+    if (next) {
+      setResultsOpen(false)
+      if (event?.detail === 0) {
+        window.requestAnimationFrame(() => {
+          const first = scopeRef.current?.querySelector('input[type="checkbox"]')
+          if (first instanceof HTMLElement) first.focus({ preventScroll: true })
+        })
+      }
+    } else if (focusWasInside) {
+      scopeButtonRef.current?.focus({ preventScroll: true })
+    }
+  }
+
+  const toggleResults = () => {
+    const next = !resultsOpen
+    const active = document.activeElement
+    const focusWasInsideScope = next && scopeOpen && scopeRef.current !== null
+      && active !== null && scopeRef.current.contains(active)
+    setResultsOpen(next)
+    if (next) setScopeOpen(false)
+    if (focusWasInsideScope) inputRef.current?.focus({ preventScroll: true })
+  }
+
+  const stopHistory = () => { setHistoryStoppedQuery(query) }
+  const continueHistory = () => { setHistoryStoppedQuery(null) }
+  const retryHistory = () => {
+    setHistoryStoppedQuery(null)
+    requestOlderHistory()
+  }
+
   const close = useCallback(() => {
     const active = document.activeElement
     const focusWasInside = active instanceof Element && active.closest('[data-dsh-session-find]') !== null
@@ -1403,6 +2393,7 @@ function FindTrigger(props) {
     previousFocusRef.current = null
     clearHighlight(highlightName)
     clearLiveJump()
+    cancelJump()
     host.close()
     if (!focusWasInside) return
     const canRestore = previous !== null
@@ -1414,7 +2405,7 @@ function FindTrigger(props) {
       const trigger = triggerRef.current
       if (trigger !== null) trigger.focus({ preventScroll: true })
     }
-  }, [clearLiveJump, highlightName, host])
+  }, [cancelJump, clearLiveJump, highlightName, host])
 
   const onDocumentKeyDown = useCallback((event) => {
     if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
@@ -1520,6 +2511,11 @@ function FindTrigger(props) {
     if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229 || event.defaultPrevented) return
     event.preventDefault()
     event.stopPropagation()
+    if (scopeOpen) {
+      setScopeOpen(false)
+      scopeButtonRef.current?.focus({ preventScroll: true })
+      return
+    }
     close()
   }
 
@@ -1536,29 +2532,36 @@ function FindTrigger(props) {
   }
 
   const invalidRegex = searchError !== null
+  const noChannels = channels.length === 0
   const countText = query.length === 0
     ? ''
     : invalidRegex
       ? t('find.invalidRegexShort')
-      : loading && documents.length === 0
-        ? t('find.searching')
-        : matches.length === 0
-          ? t('find.noMatches')
-          : `${safeIndex + 1}/${matches.length}`
+      : noChannels
+        ? t('find.noScopes')
+        : loading && documents.length === 0
+          ? t('find.searching')
+          : matches.length === 0
+            ? t('find.noMatches')
+            : `${safeIndex + 1}/${matches.length}`
   const countAria = query.length === 0
     ? ''
     : invalidRegex
       ? t('find.invalidRegex')
-      : loading && documents.length === 0
-        ? t('find.searching')
-        : matches.length === 0
-          ? t('find.noMatches')
-          : t('find.position', { current: safeIndex + 1, total: matches.length })
+      : noChannels
+        ? t('find.noScopesAria')
+        : loading && documents.length === 0
+          ? t('find.searching')
+          : matches.length === 0
+            ? t('find.noMatches')
+            : t('find.position', { current: safeIndex + 1, total: matches.length })
   let emptyMessage = null
   if (invalidRegex) {
     emptyMessage = t('results.invalidRegex')
   } else if (failed && documents.length === 0) {
     emptyMessage = t('results.error')
+  } else if (noChannels) {
+    emptyMessage = t('results.noScopes')
   } else if (loading && documents.length === 0) {
     emptyMessage = t('results.loading')
   } else if (query.length === 0) {
@@ -1567,26 +2570,49 @@ function FindTrigger(props) {
     emptyMessage = documents.length === 0 ? t('results.emptyConversation') : t('results.empty')
   }
   const historyFailed = historyLoadStatus === 'error'
+  const historyPaused = historyStoppedQuery === query && query.length > 0 && searchError === null
+    && hasMore && !loading && !failed
   const historyScope = inheritedFolded
     ? t('scope.inheritedFolded')
     : hasMore
-      ? (historyFailed ? t('scope.historyError') : autoLoadHistory ? t('scope.loadingHistory') : t('scope.loaded'))
+      ? (historyFailed
+          ? t('scope.historyError')
+          : historyPaused
+            ? t('scope.historyPaused')
+            : autoLoadHistory
+              ? t('scope.loadingHistory')
+              : t('scope.loaded'))
       : null
+  const channelsText = channelSummary(channels, t)
   const scopeText = [
     t('scope.current'),
+    t('scope.range', { channels: channelsText }),
     ...(historyScope !== null ? [historyScope] : []),
-    t('scope.channels'),
   ].join(' · ')
-  const showHistoryRetry = historyFailed && hasMore && !loading && !failed && typeof loadOlder === 'function'
+  const showHistoryRetry = historyFailed && query.length > 0 && searchError === null
+    && hasMore && !loading && !failed && typeof loadOlder === 'function'
+  const showHistoryStop = autoLoadHistory && !historyFailed
+  const showHistoryContinue = historyPaused && !historyFailed
+  const historyAction = showHistoryRetry
+    ? { label: t('history.retry'), title: t('history.retryTitle'), onClick: retryHistory }
+    : showHistoryStop
+      ? { label: t('history.stop'), title: t('history.stopTitle'), onClick: stopHistory }
+      : showHistoryContinue
+        ? { label: t('history.continue'), title: t('history.continueTitle'), onClick: continueHistory }
+        : null
+  const scopeIsDefault = channels.length === 1 && channels[0] === 'text'
   const showResults = resultsOpen && query.length > 0
   const searchNotice = invalidRegex && !showResults ? t('find.invalidRegex') : null
   const loadNotice = !invalidRegex && failed && documents.length === 0 && !showResults ? t('results.error') : null
   const errorNotice = searchNotice ?? loadNotice
-  const notice = errorNotice ?? (jumpFailed && !invalidRegex ? t('jump.unavailable') : null)
+  const noScopesNotice = noChannels && !invalidRegex && !showResults ? t('results.noScopes') : null
+  const notice = errorNotice ?? noScopesNotice ?? (jumpFailed && !invalidRegex ? t('jump.unavailable') : null)
   const noticeIsError = errorNotice !== null
-  const resultsButtonLabel = resultsOpen
-    ? t('results.hide', { count: countAria })
-    : t('results.show', { count: countAria })
+  const resultsButtonLabel = noChannels
+    ? (resultsOpen ? t('results.hideNoScopes') : t('results.showNoScopes'))
+    : resultsOpen
+      ? t('results.hide', { count: countAria })
+      : t('results.show', { count: countAria })
   const isApple = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? '')
   const primaryShortcut = isApple ? '⌘F' : 'Ctrl+F'
   const primaryShortcutAria = isApple ? 'Meta+F' : 'Control+F'
@@ -1661,6 +2687,23 @@ function FindTrigger(props) {
               h(OptionGlyph, { kind: 'regex' }),
             ),
           ),
+          h(
+            'button',
+            {
+              ref: scopeButtonRef,
+              type: 'button',
+              className: 'dsf-scope-toggle',
+              'aria-label': t('scope.range', { channels: channelsText }),
+              'aria-expanded': scopeOpen,
+              'aria-controls': scopeOpen ? scopeId : undefined,
+              title: t('scope.range', { channels: channelsText }),
+              'data-active': !scopeIsDefault || undefined,
+              onMouseDown: event => { event.preventDefault() },
+              onClick: toggleScope,
+            },
+            h('span', { 'aria-hidden': 'true' }, t('scope.button')),
+            h(ChevronIcon, { direction: scopeOpen ? 'up' : 'down' }),
+          ),
           query.length === 0
             ? h('span', { className: 'dsf-count-placeholder', 'aria-hidden': 'true' })
             : h(
@@ -1673,7 +2716,7 @@ function FindTrigger(props) {
                 'aria-controls': resultsOpen ? resultsId : undefined,
                 title: resultsButtonLabel,
                 onMouseDown: event => { event.preventDefault() },
-                onClick: () => { setResultsOpen(value => !value) },
+                onClick: toggleResults,
               },
               h('span', { 'aria-hidden': 'true' }, countText),
               h(ChevronIcon, { direction: resultsOpen ? 'up' : 'down' }),
@@ -1717,6 +2760,48 @@ function FindTrigger(props) {
             h(CloseIcon, null),
           ),
         ),
+        scopeOpen
+          ? h(
+            'div',
+            {
+              id: scopeId,
+              ref: scopeRef,
+              className: 'dsf-scope',
+              role: 'group',
+              'aria-label': t('scope.menuLabel'),
+            },
+            h('div', { className: 'dsf-scope-title' }, t('scope.menuLabel')),
+            SEARCH_CHANNELS.map(channel => h(
+              'label',
+              {
+                key: channel,
+                className: 'dsf-scope-option',
+                onMouseDown: (event) => { event.preventDefault() },
+              },
+              h('input', {
+                type: 'checkbox',
+                className: 'dsf-scope-checkbox',
+                checked: channels.includes(channel),
+                onChange: () => { toggleChannel(channel) },
+              }),
+              h(
+                'span',
+                { className: 'dsf-scope-copy' },
+                h('span', { className: 'dsf-scope-name' }, t(`channel.${channel}`)),
+                ' ',
+                h('span', { className: 'dsf-scope-description' }, t(`scope.channel.${channel}`)),
+              ),
+            )),
+            scopeIsDefault
+              ? null
+              : h('button', {
+                type: 'button',
+                className: 'dsf-scope-reset',
+                onMouseDown: (event) => { event.preventDefault() },
+                onClick: resetChannels,
+              }, t('scope.reset')),
+          )
+          : null,
         notice !== null
           ? h(
             'div',
@@ -1747,29 +2832,43 @@ function FindTrigger(props) {
               : h(
                 'ul',
                 { className: 'dsf-list', 'aria-label': t('results.label') },
-                matches.map((match, index) => h(
-                  'li',
-                  { key: match.id },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: index === safeIndex ? 'dsf-result dsf-result-current' : 'dsf-result',
-                      'data-dsf-index': index,
-                      'aria-current': index === safeIndex ? 'true' : undefined,
-                      onMouseDown: event => { event.preventDefault() },
-                      onClick: () => { selectResult(index) },
-                    },
-                    h('span', { className: 'dsf-role' }, match.role === 'assistant' ? t('role.assistant') : t('role.user')),
+                matches.map((match, index) => {
+                  const sourceLabel = matchSourceLabel(match, t)
+                  return h(
+                    'li',
+                    { key: match.id },
                     h(
-                      'span',
-                      { className: 'dsf-snippet' },
-                      match.snippet.before,
-                      h('mark', null, match.snippet.match),
-                      match.snippet.after,
+                      'button',
+                      {
+                        type: 'button',
+                        className: index === safeIndex ? 'dsf-result dsf-result-current' : 'dsf-result',
+                        'data-dsf-index': index,
+                        'aria-current': index === safeIndex ? 'true' : undefined,
+                        onMouseDown: event => { event.preventDefault() },
+                        onClick: () => { selectResult(index) },
+                      },
+                      h('span', {
+                        className: 'dsf-channel',
+                        'data-channel': match.channel ?? 'text',
+                      }, t(`channel.${match.channel ?? 'text'}`)),
+                      ' ',
+                      sourceLabel === null
+                        ? null
+                        : h('span', {
+                          className: 'dsf-role',
+                          title: sourceLabel,
+                        }, sourceLabel),
+                      sourceLabel === null ? null : ' ',
+                      h(
+                        'span',
+                        { className: 'dsf-snippet' },
+                        match.snippet.before,
+                        h('mark', null, match.snippet.match),
+                        match.snippet.after,
+                      ),
                     ),
-                  ),
-                )),
+                  )
+                }),
               ),
           )
           : null,
@@ -1779,14 +2878,19 @@ function FindTrigger(props) {
           h(
             'span',
             null,
-            h('span', { role: 'status' }, scopeText),
-            showHistoryRetry
+            h(
+              'span',
+              { role: 'status' },
+              revealing ? `${scopeText} · ${t('jump.revealing')}` : scopeText,
+            ),
+            historyAction !== null
               ? h('button', {
                 type: 'button',
-                className: 'dsf-retry-button',
+                className: 'dsf-footer-action',
+                title: historyAction.title,
                 onMouseDown: (event) => { event.preventDefault() },
-                onClick: requestOlderHistory,
-              }, t('history.retry'))
+                onClick: historyAction.onClick,
+              }, historyAction.label)
               : null,
           ),
           h('span', null, t('hint.keys')),
@@ -1824,7 +2928,7 @@ function FindTrigger(props) {
 }
   return { FindTrigger }
 })()
-const __m7 = (() => {
+const __m9 = (() => {
 
 /**
  * Per-Session external store for one find-bar instance.
@@ -1900,7 +3004,7 @@ function createHostStore(sessionId, takeOrder) {
 }
   return { createHostStore }
 })()
-const __m8 = (() => {
+const __m10 = (() => {
 
 /** Client-side runtime copy for the find bar, trigger, and shortcut row. */
 
@@ -1921,24 +3025,50 @@ const en = {
   'find.invalidRegex': 'Invalid regular expression',
   'find.invalidRegexShort': 'Invalid regex',
   'find.position': 'Match {current} of {total}',
+  'find.noScopes': 'No scope',
+  'find.noScopesAria': 'No search scope selected',
   'role.user': 'You',
   'role.assistant': 'Assistant',
+  'role.system': 'System',
+  'channel.text': 'Message text',
+  'channel.reasoning': 'Reasoning',
+  'channel.tool': 'Tools',
+  'channel.context': 'Context',
   'results.label': 'Search results',
   'results.show': 'Show all results ({count})',
   'results.hide': 'Hide all results ({count})',
-  'results.empty': 'No message text matches this search.',
-  'results.emptyConversation': 'No searchable message text in this conversation yet. Reasoning and tool content are not included.',
+  'results.showNoScopes': 'Show results: no scope selected',
+  'results.hideNoScopes': 'Hide results: no scope selected',
+  'results.empty': 'No matches in the selected scope.',
+  'results.emptyConversation': 'No searchable content in this conversation yet.',
+  'results.noScopes': 'Select at least one search scope.',
   'results.loading': 'Loading conversation…',
   'results.error': 'This conversation could not be loaded.',
   'results.invalidRegex': 'Invalid regular expression. Fix the pattern to see results.',
-  'jump.unavailable': "This message isn't visible in the current view. Switch to Chat or expand its process group.",
+  'jump.unavailable': "This match isn't visible in the current view. Switch to Chat or expand its folded content.",
+  'jump.revealing': 'Revealing folded content…',
   'scope.current': 'Current conversation',
+  'scope.button': 'Scope',
+  'scope.menuLabel': 'Search scope',
+  'scope.range': 'Scope: {channels}',
+  'scope.all': 'All channels',
+  'scope.none': 'No scope selected',
+  'scope.channel.text': 'User and assistant replies',
+  'scope.channel.reasoning': 'Chain-of-thought content',
+  'scope.channel.tool': 'Tool names, arguments, results, and errors',
+  'scope.channel.context': 'Visible system prompts, context injections, and turn triggers',
+  'scope.reset': 'Message text only',
   'scope.loaded': 'Loaded history only',
   'scope.loadingHistory': 'Loading earlier history…',
   'scope.historyError': "Couldn't load earlier history",
+  'scope.historyPaused': 'Auto-load stopped (loaded history only)',
   'scope.inheritedFolded': 'Inherited history folded',
-  'scope.channels': 'Message text only',
   'history.retry': 'Retry',
+  'history.stop': 'Stop',
+  'history.continue': 'Continue',
+  'history.stopTitle': 'Stop requesting older pages; the current page may still finish.',
+  'history.continueTitle': 'Resume automatic history loading.',
+  'history.retryTitle': 'Request the older history page again.',
   'hint.keys': 'Enter/↓ next · Shift+Enter/↑ previous · Esc close',
   'shortcut.find': 'Find in conversation',
 }
@@ -1960,33 +3090,59 @@ const zh = {
   'find.invalidRegex': '正则表达式无效',
   'find.invalidRegexShort': '正则无效',
   'find.position': '第 {current} 个匹配，共 {total} 个',
+  'find.noScopes': '未选范围',
+  'find.noScopesAria': '未选择搜索范围',
   'role.user': '你',
   'role.assistant': '助手',
+  'role.system': '系统',
+  'channel.text': '消息正文',
+  'channel.reasoning': '思考',
+  'channel.tool': '工具',
+  'channel.context': '上下文',
   'results.label': '搜索结果',
   'results.show': '展开全部结果（{count}）',
   'results.hide': '收起全部结果（{count}）',
-  'results.empty': '没有匹配的消息正文。',
-  'results.emptyConversation': '当前会话还没有可搜索的消息正文。思维链和工具内容不在搜索范围内。',
+  'results.showNoScopes': '展开结果：未选择范围',
+  'results.hideNoScopes': '收起结果：未选择范围',
+  'results.empty': '所选范围内没有匹配。',
+  'results.emptyConversation': '当前会话还没有可搜索的内容。',
+  'results.noScopes': '至少选择一个搜索范围。',
   'results.loading': '正在加载会话…',
   'results.error': '无法加载当前会话。',
   'results.invalidRegex': '正则表达式无效，请修正后查看结果。',
-  'jump.unavailable': '当前视图看不到这条消息。请切换到 Chat，或展开它所在的过程分组。',
+  'jump.unavailable': '当前视图无法显示这条匹配。请切换到 Chat，或展开它所在的折叠内容。',
+  'jump.revealing': '正在展开折叠内容…',
   'scope.current': '当前会话',
+  'scope.button': '范围',
+  'scope.menuLabel': '搜索范围',
+  'scope.range': '范围：{channels}',
+  'scope.all': '全部范围',
+  'scope.none': '未选择范围',
+  'scope.channel.text': '用户与助手回复',
+  'scope.channel.reasoning': '思维链内容',
+  'scope.channel.tool': '工具名称、参数、结果和错误',
+  'scope.channel.context': '可见的系统提示、上下文注入和轮次触发',
+  'scope.reset': '仅保留消息正文',
   'scope.loaded': '仅已加载的历史',
   'scope.loadingHistory': '正在加载更早的历史…',
   'scope.historyError': '更早的历史加载失败',
+  'scope.historyPaused': '已停止自动加载（仅含已加载历史）',
   'scope.inheritedFolded': '继承的历史已折叠',
-  'scope.channels': '仅消息正文',
   'history.retry': '重试',
+  'history.stop': '停止',
+  'history.continue': '继续',
+  'history.stopTitle': '停止请求更早的历史页；当前页仍可能完成。',
+  'history.continueTitle': '继续自动加载历史。',
+  'history.retryTitle': '再次请求更早的历史页。',
   'hint.keys': 'Enter/↓ 下一个 · Shift+Enter/↑ 上一个 · Esc 关闭',
   'shortcut.find': '在会话中查找',
 }
   return { en, zh }
 })()
-const __m9 = (() => {
-  const { FindTrigger } = __m6;
-  const { createHostStore } = __m7;
-  const { en, zh } = __m8;
+const __m11 = (() => {
+  const { FindTrigger } = __m8;
+  const { createHostStore } = __m9;
+  const { en, zh } = __m10;
 /**
  * Client entry for dsh-session-find.
  *
@@ -2136,6 +3292,6 @@ function apply(ctx) {
 }
   return { inject, apply }
 })()
-    return __m9
+    return __m11
   },
 })
