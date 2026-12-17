@@ -130,3 +130,48 @@ export function scrollMatchIntoView({ root, trigger, target, range, panel }) {
   if (Math.abs(next - scroller.scrollTop) > 0.5) scroller.scrollTop = next
   return true
 }
+
+/**
+ * Keep a just-requested match in view while Chat settles its own scroll state.
+ *
+ * Chat may still be following the tail, restoring a reading position, or
+ * finishing a scroll animation when a find navigation runs. Re-aim on scroll
+ * events for a short window; real input outside the find panel or its header
+ * trigger releases the hold so the reader immediately regains control.
+ *
+ * @param input - conversation root, a re-aim callback, and a maximum hold time.
+ * @returns a cleanup function; the hold also expires on its own.
+ */
+export function pinMatchScroll({ root, reapply, timeoutMs = 1500 }) {
+  if (typeof window === 'undefined') return () => {}
+  const scroller = root?.querySelector('[data-conversation-scroll]') ?? null
+  if (scroller === null) return () => {}
+  let active = true
+  let timer
+  const onScroll = () => {
+    if (active) reapply()
+  }
+  const release = () => {
+    if (!active) return
+    active = false
+    if (timer !== undefined) window.clearTimeout(timer)
+    scroller.removeEventListener('scroll', onScroll)
+    window.removeEventListener('wheel', onInput, true)
+    window.removeEventListener('touchstart', onInput, true)
+    window.removeEventListener('pointerdown', onInput, true)
+    window.removeEventListener('keydown', onInput, true)
+  }
+  const onInput = (event) => {
+    const target = event.target
+    if (target !== null && typeof target.closest === 'function'
+      && target.closest('[data-dsh-session-find], [data-dsh-session-find-trigger]') !== null) return
+    release()
+  }
+  scroller.addEventListener('scroll', onScroll, { passive: true })
+  window.addEventListener('wheel', onInput, { capture: true, passive: true })
+  window.addEventListener('touchstart', onInput, { capture: true, passive: true })
+  window.addEventListener('pointerdown', onInput, { capture: true })
+  window.addEventListener('keydown', onInput, { capture: true })
+  timer = window.setTimeout(release, timeoutMs)
+  return release
+}

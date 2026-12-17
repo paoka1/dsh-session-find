@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-17
+
+### Added
+
+- A transient match hold after a successful jump. For up to 1.5 seconds, scroll movement inside the conversation re-aims at the current match so Chat's tail-follow, delayed reader sample, restored position, or history anchoring cannot immediately undo the jump. Input inside the find panel or on its header trigger does not cancel the hold; real conversation input, a new jump, query/option changes, closing, or unmounting releases it.
+- Conversation-root lookup is scoped to the nearest ancestor that owns the header's pane, so another mounted pane showing the same Session cannot capture the jump.
+
+### Fixed
+
+- Pressing Enter, using the arrow keys, or clicking a result immediately after typing could be overridden by the still-pending 150 ms automatic first-match jump; manual navigation now cancels that timer.
+- A jump could be immediately pulled back by Chat's delayed 500 ms reader sample or tail-follow when Chat still considered itself at the bottom. The match hold keeps the requested position until Chat settles.
+- The pin re-aims in the same conversation root it started in instead of possibly resolving a different mounted pane.
+
 ## [0.2.1] - 2026-12-16
 
 ### Added

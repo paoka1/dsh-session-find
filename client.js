@@ -498,7 +498,52 @@ function scrollMatchIntoView({ root, trigger, target, range, panel }) {
   if (Math.abs(next - scroller.scrollTop) > 0.5) scroller.scrollTop = next
   return true
 }
-  return { SAFE_BAND_PADDING, MIN_SAFE_BAND_HEIGHT, computeSafeBand, scrollTopForCenter, scrollMatchIntoView }
+
+/**
+ * Keep a just-requested match in view while Chat settles its own scroll state.
+ *
+ * Chat may still be following the tail, restoring a reading position, or
+ * finishing a scroll animation when a find navigation runs. Re-aim on scroll
+ * events for a short window; real input outside the find panel or its header
+ * trigger releases the hold so the reader immediately regains control.
+ *
+ * @param input - conversation root, a re-aim callback, and a maximum hold time.
+ * @returns a cleanup function; the hold also expires on its own.
+ */
+function pinMatchScroll({ root, reapply, timeoutMs = 1500 }) {
+  if (typeof window === 'undefined') return () => {}
+  const scroller = root?.querySelector('[data-conversation-scroll]') ?? null
+  if (scroller === null) return () => {}
+  let active = true
+  let timer
+  const onScroll = () => {
+    if (active) reapply()
+  }
+  const release = () => {
+    if (!active) return
+    active = false
+    if (timer !== undefined) window.clearTimeout(timer)
+    scroller.removeEventListener('scroll', onScroll)
+    window.removeEventListener('wheel', onInput, true)
+    window.removeEventListener('touchstart', onInput, true)
+    window.removeEventListener('pointerdown', onInput, true)
+    window.removeEventListener('keydown', onInput, true)
+  }
+  const onInput = (event) => {
+    const target = event.target
+    if (target !== null && typeof target.closest === 'function'
+      && target.closest('[data-dsh-session-find], [data-dsh-session-find-trigger]') !== null) return
+    release()
+  }
+  scroller.addEventListener('scroll', onScroll, { passive: true })
+  window.addEventListener('wheel', onInput, { capture: true, passive: true })
+  window.addEventListener('touchstart', onInput, { capture: true, passive: true })
+  window.addEventListener('pointerdown', onInput, { capture: true })
+  window.addEventListener('keydown', onInput, { capture: true })
+  timer = window.setTimeout(release, timeoutMs)
+  return release
+}
+  return { SAFE_BAND_PADDING, MIN_SAFE_BAND_HEIGHT, computeSafeBand, scrollTopForCenter, scrollMatchIntoView, pinMatchScroll }
 })()
 const __m4 = (() => {
 
@@ -947,7 +992,7 @@ const __m6 = (() => {
   const { extractSearchDocuments } = __m0;
   const { compileSearch, findMatches } = __m1;
   const { clearHighlight, findChatNodeElement, highlightOccurrence, highlightStyle } = __m2;
-  const { scrollMatchIntoView } = __m3;
+  const { pinMatchScroll, scrollMatchIntoView } = __m3;
   const { resolveActiveIndex } = __m4;
   const { FIND_STYLES } = __m5;
 /**
@@ -965,16 +1010,44 @@ const h = React.createElement
 const HISTORY_LOAD_DELAY_MS = 250
 
 /**
- * Locate the rendered conversation element that owns this header entry.
+ * Locate the rendered conversation elements that belong to this header's pane.
+ * Walking up from the header prefers the nearest ancestor that owns a matching
+ * content root, so another mounted pane for the same Session cannot win. The
+ * document-wide fallback only covers a header detached from its pane.
  * @param trigger - this entry's trigger button, or null while unmounting.
  * @param sessionId - Session identity used by the header.
- * @returns the closest conversation root, with a same-session fallback.
+ * @returns candidate roots in search order, without duplicates.
  */
-function conversationRoot(trigger, sessionId) {
+function conversationRoots(trigger, sessionId) {
   const local = trigger?.closest('[data-conversation-session]') ?? null
-  if (local !== null) return local
+  if (local !== null) return [local]
+  let ancestor = trigger?.parentElement ?? null
+  while (ancestor !== null) {
+    const roots = []
+    for (const root of ancestor.querySelectorAll('[data-conversation-session]')) {
+      if (root.getAttribute('data-conversation-session') === sessionId) roots.push(root)
+    }
+    if (roots.length > 0) return roots
+    ancestor = ancestor.parentElement
+  }
+  const roots = []
   for (const root of document.querySelectorAll('[data-conversation-session]')) {
-    if (root.getAttribute('data-conversation-session') === sessionId) return root
+    if (root.getAttribute('data-conversation-session') === sessionId) roots.push(root)
+  }
+  return roots
+}
+
+/**
+ * Find the visible Chat row for a match across the Session's mounted roots.
+ * @param trigger - this entry's trigger button.
+ * @param sessionId - Session identity used by the header.
+ * @param key - stable Chat node key.
+ * @returns the owning root and target row, or null.
+ */
+function findConversationTarget(trigger, sessionId, key) {
+  for (const root of conversationRoots(trigger, sessionId)) {
+    const target = findChatNodeElement(root, key)
+    if (target !== null) return { root, target }
   }
   return null
 }
@@ -1153,6 +1226,17 @@ function FindTrigger(props) {
   const optionsRef = useRef(searchOptions)
   const activeMatchIdRef = useRef(null)
   const pendingInitialJumpRef = useRef(false)
+  const scrollPinRef = useRef(null)
+  const releaseScrollPin = useCallback(() => {
+    scrollPinRef.current?.()
+    scrollPinRef.current = null
+  }, [])
+  const clearLiveJump = useCallback(() => {
+    if (liveTimerRef.current !== undefined) {
+      window.clearTimeout(liveTimerRef.current)
+      liveTimerRef.current = undefined
+    }
+  }, [])
 
   useEffect(() => {
     queryRef.current = query
@@ -1182,11 +1266,9 @@ function FindTrigger(props) {
 
   useEffect(() => () => {
     clearHighlight(highlightName)
-    if (liveTimerRef.current !== undefined) {
-      window.clearTimeout(liveTimerRef.current)
-      liveTimerRef.current = undefined
-    }
-  }, [highlightName])
+    releaseScrollPin()
+    clearLiveJump()
+  }, [clearLiveJump, highlightName, releaseScrollPin])
 
   useEffect(() => {
     if (open) return
@@ -1196,23 +1278,53 @@ function FindTrigger(props) {
     setJumpFailed(false)
     setResultsOpen(false)
     clearHighlight(highlightName)
-    if (liveTimerRef.current !== undefined) {
-      window.clearTimeout(liveTimerRef.current)
-      liveTimerRef.current = undefined
-    }
-  }, [open, highlightName])
+    releaseScrollPin()
+    clearLiveJump()
+  }, [clearLiveJump, open, highlightName, releaseScrollPin])
 
   const jumpToMatch = useCallback((match, forQuery) => {
+    releaseScrollPin()
     clearHighlight(highlightName)
-    const root = conversationRoot(triggerRef.current, sessionId)
-    if (root === null) return false
-    const target = findChatNodeElement(root, match.key)
-    if (target === null) return false
+    const located = findConversationTarget(triggerRef.current, sessionId, match.key)
+    if (located === null) return false
+    const { root, target } = located
     const range = highlightOccurrence(target, forQuery, match.occurrence, optionsRef.current, highlightName)
-    return scrollMatchIntoView({ root, trigger: triggerRef.current, target, range, panel: panelRef.current })
-  }, [highlightName, sessionId])
+    const positioned = scrollMatchIntoView({
+      root,
+      trigger: triggerRef.current,
+      target,
+      range,
+      panel: panelRef.current,
+    })
+    if (!positioned) return false
+    scrollPinRef.current = pinMatchScroll({
+      root,
+      reapply: () => {
+        const againTarget = findChatNodeElement(root, match.key)
+        if (againTarget === null) return false
+        const againRange = highlightOccurrence(
+          againTarget,
+          forQuery,
+          match.occurrence,
+          optionsRef.current,
+          highlightName,
+        )
+        return scrollMatchIntoView({
+          root,
+          trigger: triggerRef.current,
+          target: againTarget,
+          range: againRange,
+          panel: panelRef.current,
+        })
+      },
+    })
+    return true
+  }, [highlightName, releaseScrollPin, sessionId])
 
   const goTo = useCallback((index) => {
+    // A manual jump supersedes a pending live jump; otherwise a fast Enter or
+    // result click lands and then the timer snaps back to match zero.
+    clearLiveJump()
     const match = matchesRef.current[index]
     if (match === undefined) {
       activeMatchIdRef.current = null
@@ -1223,7 +1335,7 @@ function FindTrigger(props) {
     const jumped = jumpToMatch(match, queryRef.current)
     setJumpFailed(!jumped)
     return jumped
-  }, [jumpToMatch])
+  }, [clearLiveJump, jumpToMatch])
 
   const step = useCallback((delta) => {
     const total = matchesRef.current.length
@@ -1241,10 +1353,7 @@ function FindTrigger(props) {
   }, [goTo])
 
   const scheduleLiveJump = useCallback((forQuery) => {
-    if (liveTimerRef.current !== undefined) {
-      window.clearTimeout(liveTimerRef.current)
-      liveTimerRef.current = undefined
-    }
+    clearLiveJump()
     if (!open || composingRef.current || forQuery.length === 0) return
     liveTimerRef.current = window.setTimeout(() => {
       liveTimerRef.current = undefined
@@ -1257,9 +1366,10 @@ function FindTrigger(props) {
       setActiveIndex(0)
       goTo(0)
     }, 150)
-  }, [goTo, open])
+  }, [clearLiveJump, goTo, open])
 
   const changeQuery = useCallback((next) => {
+    releaseScrollPin()
     queryRef.current = next
     activeIndexRef.current = 0
     activeMatchIdRef.current = null
@@ -1270,9 +1380,10 @@ function FindTrigger(props) {
     if (next.length === 0) setResultsOpen(false)
     clearHighlight(highlightName)
     scheduleLiveJump(next)
-  }, [highlightName, scheduleLiveJump])
+  }, [highlightName, releaseScrollPin, scheduleLiveJump])
 
   const toggleOption = (option) => {
+    releaseScrollPin()
     if (option === 'caseSensitive') setCaseSensitive(value => !value)
     else if (option === 'wholeWord') setWholeWord(value => !value)
     else setRegex(value => !value)
@@ -1291,10 +1402,7 @@ function FindTrigger(props) {
     const previous = previousFocusRef.current
     previousFocusRef.current = null
     clearHighlight(highlightName)
-    if (liveTimerRef.current !== undefined) {
-      window.clearTimeout(liveTimerRef.current)
-      liveTimerRef.current = undefined
-    }
+    clearLiveJump()
     host.close()
     if (!focusWasInside) return
     const canRestore = previous !== null
@@ -1306,7 +1414,7 @@ function FindTrigger(props) {
       const trigger = triggerRef.current
       if (trigger !== null) trigger.focus({ preventScroll: true })
     }
-  }, [highlightName, host])
+  }, [clearLiveJump, highlightName, host])
 
   const onDocumentKeyDown = useCallback((event) => {
     if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
@@ -1418,10 +1526,7 @@ function FindTrigger(props) {
   const onCompositionStart = () => {
     composingRef.current = true
     setComposing(true)
-    if (liveTimerRef.current !== undefined) {
-      window.clearTimeout(liveTimerRef.current)
-      liveTimerRef.current = undefined
-    }
+    clearLiveJump()
   }
 
   const onCompositionEnd = (event) => {

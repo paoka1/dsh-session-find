@@ -122,7 +122,7 @@ Matching is compiled by `compileSearch`. It builds a global pattern with the `u`
 
 ## Navigation and highlight
 
-The widget locates its conversation root from the header entry's DOM ancestry (`[data-conversation-session]`). A result carries its stable Chat node key. Rows are selected by the Chat target's `data-chat-node-key` marker; for assistant rows split into parts, the response part is preferred.
+The widget locates its conversation root by walking up from the header trigger to the nearest ancestor that owns a matching `[data-conversation-session]` root, so another mounted pane showing the same Session cannot win. If the header is detached from its pane, it falls back to document order. A result carries its stable Chat node key. Rows are selected by the Chat target's `data-chat-node-key` marker; for assistant rows split into parts, the response part is preferred.
 
 The visible occurrence is marked with the CSS Custom Highlight API, and the same DOM `Range` drives navigation:
 
@@ -133,6 +133,8 @@ The visible occurrence is marked with the CSS Custom Highlight API, and the same
 5. pass that range (or, if none was found, the row) to `scrollMatchIntoView`.
 
 `scrollMatchIntoView` finds the conversation scrollport, computes the usable vertical band by subtracting the conversation header, sticky composer seat, and this plugin's own panel when it overlaps the match horizontally, centers the first line of the match range in that band, and assigns the resulting `scrollTop`. The pure geometry lives in `computeSafeBand` and `scrollTopForCenter`. A range fallback keeps scrolling useful when a browser lacks CSS Highlights. No text nodes, wrappers, attributes, or message components are replaced; the plugin owns only its `::highlight(...)` pseudo-element style and removes its registry entry when closing or unmounting.
+
+Chat can override a programmatic jump while it still follows the tail, while its delayed reader sample is pending, or while a restored reading position or history anchor settles. After a successful jump the widget therefore starts a short hold (`pinMatchScroll`, up to 1.5 s) that re-aims on scroll events. The hold ignores input whose target is inside the find panel or its header trigger, so opening the result dropdown does not cancel it; genuine conversation input, a new jump, query/option changes, panel close, or unmount releases it. Manual navigation also cancels a pending 150 ms automatic first-match timer, so a fast Enter press or result click cannot be overwritten by the live jump.
 
 ## Extension points
 
@@ -156,6 +158,6 @@ The current DOM highlight and in-session jump logic can be reused after a result
 
 ## Testing strategy
 
-- Node tests cover matching, option combinations (case, whole word, regex), Unicode offsets, snippets, literal escaping, error handling, document extraction, safe-band scroll geometry, the header face's older-history loader, and the generated bundle's registration and shortcut routing with a lightweight Context harness.
+- Node tests cover matching, option combinations (case, whole word, regex), Unicode offsets, snippets, literal escaping, error handling, document extraction, active-result selection, safe-band scroll geometry, the header face's older-history loader, and the generated bundle's registration and shortcut routing with a lightweight Context harness.
 - `npm run check` verifies that `client.js` is in sync and both runtime entries parse.
-- Browser visual and interaction checks are manual while the plugin is consumed through a live DSH page. Verify light and dark themes, English and Chinese locales, header hover/focus, keyboard navigation, code-preview handoff, and scroll/highlight behavior.
+- Browser visual and interaction checks are manual while the plugin is consumed through a live DSH page. Verify light and dark themes, English and Chinese locales, header hover/focus, keyboard navigation, code-preview handoff, scroll/highlight behavior, and match navigation while Chat is following, restoring, or loading history.

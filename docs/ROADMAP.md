@@ -20,7 +20,7 @@ Known limits are listed in the [README](../README.md#scope-and-limitations).
 
 Goal: let users search beyond main prose and express more precise queries without changing the core find-bar workflow.
 
-The three match-option toggles (case, whole word, and regular expression) shipped in package `0.2.0`. Automatic older-history loading, range-based positioning, and result preservation across history prepends shipped in `0.2.1`; channel filters and revealing folded process rows remain open.
+The three match-option toggles (case, whole word, and regular expression) shipped in package `0.2.0`. Automatic older-history loading, range-based positioning, and result preservation across history prepends shipped in `0.2.1`; manual-navigation precedence and the short-lived match hold against Chat's follow/restore settling shipped in `0.2.2`. Channel filters and revealing folded process rows remain open.
 
 ### Search options
 
@@ -42,6 +42,7 @@ The three match-option toggles (case, whole word, and regular expression) shippe
 - [ ] Use a history-only loader that does not pause Chat's reader follow state while pages load.
 - [x] Keep the current result position stable when new messages arrive or history is prepended by tracking the active match id.
 - [x] Scroll the matched text itself into the usable area below the conversation header and above the composer.
+- [x] Keep a requested match in view while Chat settles its delayed reader sample, tail-follow, or restored position.
 
 ### Engineering
 
