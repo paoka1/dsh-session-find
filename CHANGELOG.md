@@ -2,6 +2,47 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- A dedicated global conversation-search view in the sidebar panel list, with a focusable query field, **Messages** and **Tools** content scopes, grouped results by Session, and a rebindable command in DSH's shortcut reference.
+- Global result groups with Session title, Workspace/directory, role or channel badge, snippet, loaded match count, archived/capped-count notes, and explicit initial, loading, cancelled, partial-empty, final-empty, invalid-request, permission-denied, unavailable, cursor-expired, and generic error states.
+- Workspace, archived-visibility, and per-Session Include/Exclude filters. Multiple includes form an allowlist, while excludes remove sessions. Active Session filters appear as removable chips. Changing Workspace or archived visibility removes selections that no longer apply.
+- Cursor-paged continuation with **Load more**, spinner/status progress, **Cancel** for initial and continuation requests, debounced live queries, and strict generation-token cancellation so late responses cannot overwrite a newer search.
+- An authenticated exact `POST /session-find/search` Host route with `auth: 'required'`, an owner-only check, bounded JSON parsing, cancellation, and stable public error codes. The Host service reads visible Sessions, Workspace membership, the archive set, ranked grouped hits, per-Session event hits, titles, and target metadata through DSH's Session Query and Workspace Registry facilities.
+- Result opening that resolves an event's `seq` to Chat identity (user message or wake-up turn trigger seq, assistant turn/step, or durable Tool call id/path), calls `Session.loadThrough(seq)`, reveals the existing Chat row with the current find-bar fold helpers, highlights an exact local occurrence when present, and falls back to the regular find bar with a visible notice if the target cannot be revealed. A successful landing has a polite screen-reader confirmation.
+- Unit tests for Host ranking/paging/filtering/cancellation/visibility/archive/unavailable Sessions, Host route authorization/validation/error mapping, Client response normalization, query-store debounce/cancel/continuation/retry/repeated cursors and scroll/focus memory, target mapping for user/context/turn-trigger/assistant/nested Tool events, Session-picker projection, pending-jump replacement, and cancelled-open guards.
+- A detailed [global-search design](docs/GLOBAL_SEARCH.md) covering the Host contract, access rules, navigation, privacy, and limits.
+
+### Changed
+
+- The Host entry is no longer empty. It registers the search route when DSH's WebServer is available while keeping Session Query and the Workspace Registry optional at request time; the current-conversation find bar can therefore keep working if global search is unavailable.
+- The Client plugin now declares the standard layout and Workspace UI services and lists the layout, sidebar, and Workspace Client packages in its bundle dependencies. The dedicated view reuses the root main slot and sidebar panel mechanism rather than adding an iframe or wrapping Chat.
+- The existing find bar observes a pending global target and subscribes to Chat while one is present, but its query, scope, history, and highlight behavior is otherwise unchanged. Global-result opening uses the existing find-bar reveal/scroll/hold helpers.
+- README, architecture, roadmap, plugin metadata, and English/Simplified Chinese runtime copy now describe both current-conversation and global search.
+
+### Fixed
+
+- Opening a global result now has a bounded resolve deadline (15 seconds), aborts the request when the global view unmounts or starts a newer search, ignores late results, and never switches Sessions after cancellation. The target landing has a 10-second overall deadline and completes a pending jump when its Session header unmounts, so an abandoned jump cannot replay later.
+- A `user/message` hit rendered by Chat as a wake-up `turn-trigger` now maps to that Chat node instead of falling through to the find-bar fallback.
+- Live-region containers now hold only text; their Cancel, Retry, and Dismiss buttons are siblings. Controls that disappear after an action return focus to the persistent query field when focus would otherwise drop to the document. Result rows use `aria-disabled` with a synchronous opening guard, keeping focus and the archived-note description reachable.
+- The Sessions picker focuses its search field when opened and closes on Escape with focus returned to the Sessions button. **Include** wording now matches its allowlist semantics, and a short picker note explains how multiple selections combine. Chip-remove targets are 24 px, and the unsupported `--dsw-alias-label-quaternary` token was replaced.
+- Returning to the global view restores the scroll offset and the last-opened result's focus. A repeated continuation cursor now becomes a fresh-search error, and invalid-request versus invalid-response errors have accurate copy.
+
+### Security and privacy
+
+- The global route authenticates through DSH's WebServer/Connection and admits only the `owner` principal. A non-owner receives `permission-denied` rather than Session data.
+- Visibility, archive, Workspace, include, and exclude filters are applied to every returned Session. Deleted/unavailable candidates are skipped during paging, and archived results are readable but not openable.
+- Only bounded metadata and snippets cross the route; full message bodies stay in DSH's logs and are loaded through the existing Session transport when a result is opened. Query text and results remain in browser memory, and the plugin adds no third-party requests, model requests, Session events, analytics, or on-disk query store.
+
+### Known limits
+
+- Global search uses DSH's ranked full-text session index, which covers message content and tool calls/results. Reasoning and visible/hidden context remain current-conversation scopes. Queries are treated as literal phrases for case-insensitive token/phrase recall (FTS syntax is inert); they do not match arbitrary substrings inside a larger token. Substring recall and case-sensitive, whole-word, and regular-expression modes remain current-conversation options.
+- Match counts are the matches loaded in one per-Session page (at most eight), with a plus/cap note when more events exist. Archived result groups are visible only with **Include archived** enabled and are not openable from the view.
+- Layout and landing require the Chat view. If another conversation view is active or the target row cannot be revealed, the fallback find bar reports the state. Live light/dark and English/Chinese visual verification remains pending.
+- The Host route requires Session Query and the Workspace Registry; without them the global view reports search unavailable while current-conversation find remains available.
+
 ## [0.2.3] - 2026-12-17
 
 ### Added

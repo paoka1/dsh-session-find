@@ -27,3 +27,18 @@ test('plugin display metadata is present in both locales', () => {
     assert.equal(meta.detail, undefined)
   }
 })
+
+test('global search source references only dictionary keys present in both locales', () => {
+  const files = ['src/client/global-panel.js', 'src/client/index.js']
+  const keys = new Set(['channel.text', 'channel.tool', 'scope.channel.text', 'scope.channel.tool'])
+  for (const file of files) {
+    const source = fs.readFileSync(file, 'utf8')
+    for (const match of source.matchAll(/\bt\(\s*['"]([^'"]+)['"]\s*\)/gu)) {
+      keys.add(match[1])
+    }
+  }
+  for (const key of [...keys].sort()) {
+    assert.ok(typeof en[key] === 'string' && en[key].length > 0, `missing English key ${key}`)
+    assert.ok(typeof zh[key] === 'string' && zh[key].length > 0, `missing Chinese key ${key}`)
+  }
+})

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session find",
-    "description": "Search message text, reasoning, tool names, arguments, and results, and visible system/context injections in the current conversation with Ctrl+F (Command+F on macOS) or the header search button. Scope, case, whole-word, and regular-expression options combine. Earlier history loads automatically once a valid query settles, and jumps open folded Chat content to reach the match."
+    "description": "Find in the current conversation with Ctrl+F (Command+F on macOS) or the header search button, then search across visible conversations from the sidebar global view. Current-conversation search covers message text, reasoning, tool calls/results, and visible context with case, whole-word, regex, scope, and older-history options. Global search uses DSH's session-query index for message and tool content, with workspace, archive, and session filters, bounded paging, cancellation, and jumps that open the matched message in Chat."
   }
 }

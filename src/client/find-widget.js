@@ -13,6 +13,7 @@ import { DEFAULT_SEARCH_CHANNELS, SEARCH_CHANNELS } from '../core/channels.js'
 import { extractSearchDocuments } from '../core/documents.js'
 import { compileSearch, findMatches } from '../core/search.js'
 import { clearHighlight, highlightOccurrence, highlightStyle } from './highlight.js'
+import { GLOBAL_TARGET_MATCH_OPTIONS, resolveGlobalTargetMatch } from './global-target.js'
 import { findMatchRow, resolveRevealedTarget, revealMatchTarget } from './reveal.js'
 import { pinMatchScroll, scrollMatchIntoView } from './scroll.js'
 import { resolveActiveIndex } from './selection.js'
@@ -20,6 +21,18 @@ import { FIND_STYLES } from './styles.js'
 
 const h = React.createElement
 const HISTORY_LOAD_DELAY_MS = 250
+const GLOBAL_JUMP_OPEN_TIMEOUT_MS = 4000
+const GLOBAL_JUMP_HISTORY_TIMEOUT_MS = 2500
+const GLOBAL_JUMP_LOAD_TIMEOUT_MS = 5000
+const GLOBAL_JUMP_TARGET_TIMEOUT_MS = 2200
+const GLOBAL_JUMP_DOM_TIMEOUT_MS = 1800
+const GLOBAL_JUMP_TOTAL_TIMEOUT_MS = 10000
+const GLOBAL_JUMP_POLL_MS = 100
+const NO_JUMP_SNAPSHOT = { request: null }
+const NO_JUMP_STORE = {
+  getSnapshot: () => NO_JUMP_SNAPSHOT,
+  subscribe: () => () => {},
+}
 
 /**
  * Locate the rendered conversation elements that belong to this header's pane.
@@ -213,19 +226,26 @@ function listenForUserCancel(cancel) {
  * @returns the trigger button plus an optional panel.
  */
 export function FindTrigger(props) {
-  const { sessionId, host, loadOlder, useChat, useConversation, useSession, useDocumentPortal, t } = props
+  const {
+    sessionId, host, loadOlder, loadThrough, jumpStore,
+    useChat, useConversation, useSession, useDocumentPortal, t,
+  } = props
   const Portal = useDocumentPortal()
   const state = useSyncExternalStore(host.subscribe, host.getSnapshot, host.getSnapshot)
   const open = state.open
+  const jumps = jumpStore ?? NO_JUMP_STORE
+  const jumpSnapshot = useSyncExternalStore(jumps.subscribe, jumps.getSnapshot, jumps.getSnapshot)
+  const pendingJump = jumpSnapshot.request?.sessionId === sessionId ? jumpSnapshot.request : null
   // Returning null while closed keeps Chat's streaming publications from
   // re-rendering the header for a panel that is not visible.
-  const chat = useChat(snapshot => open ? snapshot : null)
+  const chat = useChat(snapshot => (open || pendingJump !== null) ? snapshot : null)
   const inheritedFolded = useConversation(snapshot => snapshot.inheritedHistoryFolded === true)
   const hasMore = useSession(snapshot => snapshot.hasMore) && !inheritedFolded
   const firstSeq = useSession(snapshot => snapshot.firstSeq)
   const loading = useSession(snapshot => snapshot.openState === 'cold' || snapshot.openState === 'loading')
   const failed = useSession(snapshot => snapshot.openState === 'error')
   const historyLoadStatus = useSession(snapshot => snapshot.historyLoadStatus)
+  const openState = useSession(snapshot => snapshot.openState)
   const [query, setQuery] = useState('')
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [wholeWord, setWholeWord] = useState(false)
@@ -238,6 +258,7 @@ export function FindTrigger(props) {
   const [historyReadyQuery, setHistoryReadyQuery] = useState(null)
   const [activeIndex, setActiveIndex] = useState(0)
   const [jumpFailed, setJumpFailed] = useState(false)
+  const [jumpLanded, setJumpLanded] = useState(false)
   const [resultsOpen, setResultsOpen] = useState(false)
   const triggerRef = useRef(null)
   const inputRef = useRef(null)
@@ -252,6 +273,15 @@ export function FindTrigger(props) {
   const lastOpenRequestRef = useRef(-1)
   const previousFocusRef = useRef(null)
   const wasOpenRef = useRef(false)
+  const chatRef = useRef(chat)
+  chatRef.current = chat
+  const openStateRef = useRef(openState)
+  openStateRef.current = openState
+  const historyLoadStatusRef = useRef(historyLoadStatus)
+  historyLoadStatusRef.current = historyLoadStatus
+  const openRef = useRef(open)
+  openRef.current = open
+  const suppressOpenJumpRef = useRef(false)
   const documents = useMemo(() => extractSearchDocuments(chat, channels), [chat, channels])
   const searchOptions = useMemo(() => ({ caseSensitive, wholeWord, regex }), [caseSensitive, wholeWord, regex])
   const search = useMemo(() => {
@@ -346,6 +376,7 @@ export function FindTrigger(props) {
     wasOpenRef.current = false
     previousFocusRef.current = null
     pendingInitialJumpRef.current = false
+    suppressOpenJumpRef.current = false
     setJumpFailed(false)
     setResultsOpen(false)
     setScopeOpen(false)
@@ -360,6 +391,12 @@ export function FindTrigger(props) {
     }
     return null
   }, [sessionId])
+  const cancelJumpRef = useRef(cancelJump)
+  cancelJumpRef.current = cancelJump
+  const clearLiveJumpRef = useRef(clearLiveJump)
+  clearLiveJumpRef.current = clearLiveJump
+  const findRootForMatchRef = useRef(findRootForMatch)
+  findRootForMatchRef.current = findRootForMatch
 
   const installMatchPin = useCallback((root, match, forQuery, token) => {
     scrollPinRef.current = pinMatchScroll({
@@ -618,6 +655,10 @@ export function FindTrigger(props) {
       previousFocusRef.current = active instanceof Element && active !== document.body ? active : null
     }
     pendingInitialJumpRef.current = false
+    if (suppressOpenJumpRef.current) {
+      suppressOpenJumpRef.current = false
+      return
+    }
     const list = matchesRef.current
     if (queryRef.current.length === 0) {
       setJumpFailed(false)
@@ -681,6 +722,250 @@ export function FindTrigger(props) {
     if (rowRect.top < listRect.top) list.scrollTop += rowRect.top - listRect.top
     else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom
   }, [open, position, query, resultsOpen, safeIndex, searchOptions, matches.length])
+
+  useEffect(() => {
+    if (pendingJump === null) return undefined
+    const request = pendingJump
+    setJumpLanded(false)
+    let aborted = false
+    let cancelled = false
+    let completed = false
+    let stopCancel = () => {}
+    let token = 0
+    let overallTimer = 0
+    const isStopped = () => aborted || cancelled || completed
+    const sleep = ms => new Promise(resolve => { window.setTimeout(resolve, ms) })
+    const clearOverallTimer = () => {
+      if (overallTimer === 0) return
+      window.clearTimeout(overallTimer)
+      overallTimer = 0
+    }
+    const waitFor = async (predicate, timeoutMs) => {
+      const deadline = Date.now() + timeoutMs
+      while (!isStopped() && token === jumpTokenRef.current) {
+        const value = predicate()
+        if (value !== null && value !== undefined) return value
+        if (Date.now() >= deadline) return null
+        await sleep(GLOBAL_JUMP_POLL_MS)
+      }
+      return null
+    }
+    const finish = () => {
+      completed = true
+      stopCancel()
+      clearOverallTimer()
+    }
+    const yieldRequest = () => {
+      if (completed) return
+      completed = true
+      stopCancel()
+      clearOverallTimer()
+      jumps.complete(request.id)
+    }
+    const fail = () => {
+      if (completed || isStopped()) return
+      completed = true
+      stopCancel()
+      clearOverallTimer()
+      cancelJumpRef.current()
+      clearHighlight(highlightName)
+      composingRef.current = false
+      setComposing(false)
+      setQuery(request.query)
+      queryRef.current = request.query
+      setCaseSensitive(false)
+      setWholeWord(false)
+      setRegex(false)
+      optionsRef.current = GLOBAL_TARGET_MATCH_OPTIONS
+      const channels = request.scopes.filter(scope => scope === 'text' || scope === 'tool')
+      setChannels(channels.length > 0 ? channels : ['text'])
+      activeIndexRef.current = 0
+      activeMatchIdRef.current = null
+      pendingInitialJumpRef.current = false
+      setActiveIndex(0)
+      setJumpFailed(true)
+      setJumpLanded(false)
+      setResultsOpen(false)
+      setScopeOpen(false)
+      setHistoryStoppedQuery(request.query)
+      suppressOpenJumpRef.current = true
+      host.open()
+      jumps.complete(request.id)
+    }
+    const cancel = () => {
+      if (completed || aborted) return
+      aborted = true
+      completed = true
+      stopCancel()
+      clearOverallTimer()
+      cancelJumpRef.current()
+      clearHighlight(highlightName)
+      setJumpLanded(false)
+      jumps.complete(request.id)
+    }
+    const run = async () => {
+      clearLiveJumpRef.current()
+      cancelJumpRef.current()
+      clearHighlight(highlightName)
+      token = jumpTokenRef.current
+      stopCancel = listenForUserCancel(cancel)
+      if (openRef.current && queryRef.current.length > 0) {
+        setHistoryStoppedQuery(queryRef.current)
+      }
+      const opened = await waitFor(() => {
+        const state = openStateRef.current
+        return state === 'open' ? true : state === 'error' ? false : null
+      }, GLOBAL_JUMP_OPEN_TIMEOUT_MS)
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (opened !== true) {
+        fail()
+        return
+      }
+      await waitFor(() => {
+        const status = historyLoadStatusRef.current
+        return status === 'loading' || status === 'pendingConsumption' ? null : true
+      }, GLOBAL_JUMP_HISTORY_TIMEOUT_MS)
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (typeof loadThrough === 'function') {
+        try {
+          await Promise.race([
+            loadThrough(sessionId, request.target.seq),
+            sleep(GLOBAL_JUMP_LOAD_TIMEOUT_MS),
+          ])
+        } catch {
+          // The target poll below decides whether history was enough.
+        }
+      }
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      const target = await waitFor(
+        () => resolveGlobalTargetMatch(chatRef.current, request.target, request.query),
+        GLOBAL_JUMP_TARGET_TIMEOUT_MS,
+      )
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (target === null) {
+        fail()
+        return
+      }
+      const root = await waitFor(
+        () => findRootForMatchRef.current(target.match),
+        GLOBAL_JUMP_DOM_TIMEOUT_MS,
+      )
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (root === null) {
+        fail()
+        return
+      }
+      let targetElement
+      try {
+        targetElement = await revealMatchTarget(root, target.match, {
+          isCancelled: () => isStopped() || token !== jumpTokenRef.current,
+        })
+      } catch {
+        targetElement = null
+      }
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (targetElement === null) {
+        fail()
+        return
+      }
+      let range = null
+      if (target.highlight !== null) {
+        range = highlightOccurrence(
+          targetElement,
+          request.query,
+          target.highlight.occurrence,
+          GLOBAL_TARGET_MATCH_OPTIONS,
+          highlightName,
+        )
+      }
+      const positioned = scrollMatchIntoView({
+        root,
+        trigger: triggerRef.current,
+        target: targetElement,
+        range,
+        panel: panelRef.current,
+      })
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (!positioned) {
+        fail()
+        return
+      }
+      const release = pinMatchScroll({
+        root,
+        reapply: () => {
+          if (isStopped() || token !== jumpTokenRef.current) return false
+          const againTarget = resolveRevealedTarget(root, target.match)
+          if (againTarget === null) return false
+          const againRange = target.highlight !== null
+            ? highlightOccurrence(
+              againTarget,
+              request.query,
+              target.highlight.occurrence,
+              GLOBAL_TARGET_MATCH_OPTIONS,
+              highlightName,
+            )
+            : null
+          return scrollMatchIntoView({
+            root,
+            trigger: triggerRef.current,
+            target: againTarget,
+            range: againRange,
+            panel: panelRef.current,
+          })
+        },
+      })
+      scrollPinRef.current = release
+      finish()
+      setJumpFailed(false)
+      setJumpLanded(true)
+      jumps.complete(request.id)
+    }
+    overallTimer = window.setTimeout(() => {
+      if (completed || isStopped()) return
+      fail()
+    }, GLOBAL_JUMP_TOTAL_TIMEOUT_MS)
+    void run().catch(() => {
+      if (!completed && !isStopped()) fail()
+    })
+    return () => {
+      cancelled = true
+      stopCancel()
+      clearOverallTimer()
+      if (!completed) {
+        cancelJumpRef.current()
+        clearHighlight(highlightName)
+        jumps.complete(request.id)
+      }
+    }
+  }, [pendingJump, jumps, sessionId, loadThrough, host, highlightName])
 
   const onInputKeyDown = (event) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -1111,6 +1396,11 @@ export function FindTrigger(props) {
         },
       },
       h(SearchIcon, null),
+    ),
+    h(
+      'span',
+      { className: 'dsf-sr-only', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+      jumpLanded ? t('jump.landed') : '',
     ),
     panel,
   )

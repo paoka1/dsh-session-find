@@ -16,7 +16,7 @@ The roadmap separates the current-session find bar from Host-backed global searc
 
 Known limits are listed in the [README](../README.md#scope-and-limitations).
 
-## v0.2 — Advanced current-session search (in progress)
+## v0.2 — Advanced current-session search (shipped)
 
 Goal: let users search beyond main prose and express more precise queries without changing the core find-bar workflow.
 
@@ -58,24 +58,31 @@ Goal: search across conversations the way an editor searches a workspace, and fi
 
 ### Search surface
 
-- [ ] A dedicated search view with a query field, option controls, and grouped results by Session.
-- [ ] Session and workspace filters: include/exclude selected sessions, archived-session visibility, and a workspace selector.
-- [ ] Result rows with Session title, role or channel, snippet, and match count.
-- [ ] Paging or incremental loading for large result sets; explicit progress and cancellation.
-- [ ] Opening a result switches to the Session, loads the needed history if necessary, and lands on the matching message.
+- [x] A dedicated search view with a query field, scope/filter option controls, and grouped results by Session.
+- [x] Session and workspace filters: include/exclude selected sessions, archived-session visibility, and a workspace selector.
+- [x] Result rows with Session title, role or channel, snippet, and match count.
+- [x] Paging or incremental loading for large result sets; explicit progress and cancellation.
+- [x] Opening a result switches to the Session, loads the needed history if necessary, and lands on the matching message.
 
 ### Host backing
 
-- [ ] Add a Host search service that reads persisted and live session logs through DSH's session-query facilities.
-- [ ] Return only bounded result pages and metadata; keep message bodies on demand.
-- [ ] Respect DSH access rules and archive/delete state for every Session.
-- [ ] Add tests for ranking, pagination, filtering, cancellation, and unavailable sessions.
+- [x] Add a Host search service that reads persisted and live session logs through DSH's session-query facilities.
+- [x] Return only bounded result pages and metadata; keep message bodies on demand.
+- [x] Respect DSH access rules and archive/delete state for every Session.
+- [x] Add tests for ranking, pagination, filtering, cancellation, and unavailable sessions.
 
 ### Product polish
 
-- [ ] Keyboard entry point in the global search view and a shortcut reference row.
-- [ ] Empty, loading, error, and permission-denied states.
-- [ ] Documentation for configuration and privacy implications.
+- [x] Keyboard entry point in the global search view and a shortcut reference row.
+- [x] Empty, loading, error, and permission-denied states.
+- [x] Documentation for configuration and privacy implications.
+
+The v0.3 implementation is documented in [GLOBAL_SEARCH.md](GLOBAL_SEARCH.md). Its indexed global surface intentionally covers message content and tool calls/results; current-conversation reasoning/context and the case/whole-word/regular-expression match options remain current-conversation features. Archived groups are readable but not openable from the view, and the Host route is owner-only.
+
+### Follow-ups from v0.3
+
+- [ ] Manually verify the global view in light and dark themes and both locales in a live Client.
+- [ ] Extend global search to reasoning/context or advanced match options if DSH's session-query surface makes that bounded and safe.
 
 ## Later ideas (not committed)
 

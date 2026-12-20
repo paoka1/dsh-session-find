@@ -1,7 +1,7 @@
 {
   "name": "dsh-session-find",
-  "version": "0.2.3",
-  "description": "Find in the current DeepSeek Harness conversation with Ctrl+F.",
+  "version": "0.3.0",
+  "description": "Find in the current conversation or search across conversations in DeepSeek Harness.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -17,6 +17,7 @@
     "dsh",
     "dsh-plugin",
     "session-search",
+    "global-search",
     "find"
   ],
   "exports": {
@@ -53,7 +54,10 @@
         "@deepseek-ai/dsh-client-shortcuts",
         "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-session"
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
   },
@@ -63,7 +67,7 @@
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "check": "node scripts/build-client.mjs --check && node --check client.js && node --check index.js",
+    "check": "node scripts/build-client.mjs --check && node --check client.js && node --check index.js && node --check src/core/route.js && node --check src/host/search.js && node --check src/host/route.js",
     "test": "node --test",
     "prepack": "node scripts/build-client.mjs --check"
   }

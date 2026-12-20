@@ -590,6 +590,255 @@ function highlightOccurrence(root, query, occurrence, options, name) {
   return { supportsHighlights, clearHighlight, highlightStyle, highlightOccurrence }
 })()
 const __m4 = (() => {
+  const { extractSearchDocuments } = __m1;
+  const { findMatches } = __m2;
+/**
+ * Pure mapping from a Host search hit to the Chat node that renders it.
+ *
+ * Host hits carry a durable event seq and type. The Chat snapshot uses
+ * different identities: user/context nodes carry the message seq, assistant
+ * steps carry turn/step, and Tool calls carry a durable call id. This module
+ * bridges those identities without touching the DOM, so the jump can load
+ * history first and reveal the exact node once it is rendered.
+ */
+
+/** Matching options used to highlight the same query the Host searched for. */
+const GLOBAL_TARGET_MATCH_OPTIONS = {
+  caseSensitive: false,
+  wholeWord: false,
+  regex: false,
+}
+
+/** Node kinds that can represent a durable user/message event. */
+const USER_EVENT_NODE_KINDS = new Set(['user', 'steering', 'context', 'turn-trigger'])
+
+/**
+ * Build the Chat node list in render order, dropping detached entries.
+ * @param chat - Chat snapshot.
+ * @returns ordered nodes with an effective key.
+ */
+function orderedNodes(chat) {
+  const nodes = []
+  if (!Array.isArray(chat.order) || !chat.nodes || typeof chat.nodes.get !== 'function') return nodes
+  for (const orderKey of chat.order) {
+    const node = chat.nodes.get(orderKey)
+    if (node === null || node === undefined || typeof node !== 'object') continue
+    if (node.visibility === 'hidden') continue
+    const key = typeof node.key === 'string' ? node.key : orderKey
+    if (typeof key === 'string' && node.data !== null && typeof node.data === 'object') {
+      nodes.push({ key, node })
+    }
+  }
+  return nodes
+}
+
+/**
+ * Whether a node has a usable anchor sequence.
+ * @param node - Chat node.
+ * @returns whether anchorSeq is a number.
+ */
+function hasAnchor(node) {
+  return typeof node.anchorSeq === 'number' && Number.isFinite(node.anchorSeq)
+}
+
+/**
+ * Pick the candidate nearest at or before the requested sequence.
+ * @param candidates - nodes in render order.
+ * @param seq - target event seq.
+ * @returns chosen node or null.
+ */
+function chooseBySeq(candidates, seq) {
+  if (candidates.length === 0) return null
+  const before = candidates.filter(item => hasAnchor(item.node) && item.node.anchorSeq <= seq)
+  if (before.length > 0) {
+    return before.reduce((best, item) => (
+      !hasAnchor(best.node) || item.node.anchorSeq > best.node.anchorSeq ? item : best
+    ))
+  }
+  return candidates.reduce((best, item) => {
+    if (!hasAnchor(item.node)) return best
+    if (!hasAnchor(best.node)) return item
+    return Math.abs(item.node.anchorSeq - seq) < Math.abs(best.node.anchorSeq - seq) ? item : best
+  })
+}
+
+/**
+ * Find an assistant step node for an assistant/message hit.
+ * @param nodes - ordered Chat nodes.
+ * @param target - Host target metadata.
+ * @returns node entry or null.
+ */
+function findAssistantNode(nodes, target) {
+  const candidates = nodes.filter(item => item.node.kind === 'assistant-step')
+  if (candidates.length === 0) return null
+  if (Number.isSafeInteger(target.turn)) {
+    const sameTurn = candidates.filter(item => item.node.data?.turn === target.turn)
+    if (Number.isSafeInteger(target.step)) {
+      const exact = sameTurn.filter(item => item.node.data?.step === target.step)
+      return exact.length > 0 ? chooseBySeq(exact, target.seq) : null
+    }
+    return sameTurn.length > 0 ? chooseBySeq(sameTurn, target.seq) : null
+  }
+  return chooseBySeq(candidates, target.seq)
+}
+
+/**
+ * Find a durable Tool call in a Chat Tool tree.
+ * @param root - Tool tree root.
+ * @param callId - target call id.
+ * @returns root-to-target call ids, or null.
+ */
+function findCallPath(root, callId) {
+  if (root === null || root === undefined || typeof root !== 'object') return null
+  const walk = (block, ancestors) => {
+    if (block === null || block === undefined || typeof block !== 'object') return null
+    const rawCallId = typeof block.callId === 'string' && block.callId.length > 0 ? block.callId : null
+    const path = rawCallId === null ? ancestors : [...ancestors, rawCallId]
+    if (rawCallId === callId) return path
+    if (Array.isArray(block.subCalls)) {
+      for (const child of block.subCalls) {
+        const found = walk(child, path)
+        if (found !== null) return found
+      }
+    }
+    return null
+  }
+  return walk(root, [])
+}
+
+/**
+ * Find a Tool call node for a tool/call or tool/result hit.
+ * @param nodes - ordered Chat nodes.
+ * @param target - Host target metadata.
+ * @returns tool node selection, or null.
+ */
+function findToolNode(nodes, target) {
+  const toolNodes = nodes.filter(item => item.node.kind === 'tool-call')
+  if (toolNodes.length === 0) return null
+  if (typeof target.callId === 'string' && target.callId.length > 0) {
+    const exact = toolNodes.find(item => findCallPath(item.node.data?.root, target.callId) !== null)
+    if (exact === undefined) return null
+    return {
+      ...exact,
+      callId: target.callId,
+      callPath: findCallPath(exact.node.data?.root, target.callId),
+    }
+  }
+  const selected = chooseBySeq(toolNodes, target.seq)
+  return selected === null ? null : { ...selected, callId: null, callPath: null }
+}
+
+/**
+ * Find a Chat node for a user/message hit.
+ * @param nodes - ordered Chat nodes.
+ * @param target - Host target metadata.
+ * @returns node entry or null.
+ */
+function findUserNode(nodes, target) {
+  return nodes.find(item => USER_EVENT_NODE_KINDS.has(item.node.kind)
+    && item.node.data?.seq === target.seq) ?? null
+}
+
+/**
+ * Resolve the channel that owns a target Chat node.
+ * @param node - Chat node.
+ * @returns find channel id.
+ */
+function channelForNode(node) {
+  if (node.kind === 'context' || node.kind === 'turn-trigger' || node.kind === 'system-prompt') return 'context'
+  if (node.kind === 'tool-call') return 'tool'
+  return 'text'
+}
+
+/**
+ * Find the first local occurrence of the query inside one selected document.
+ * @param document - searchable document.
+ * @param query - Host query.
+ * @returns find match or null.
+ */
+function matchInDocument(document, query) {
+  if (document === undefined || document === null || typeof query !== 'string' || query.length === 0) return null
+  const matches = findMatches([document], query, GLOBAL_TARGET_MATCH_OPTIONS)
+  return matches[0] ?? null
+}
+
+/**
+ * Find a local document for a target node and its channel.
+ * @param chat - Chat snapshot.
+ * @param channel - selected channel.
+ * @param selection - target node selection.
+ * @returns matching document or null.
+ */
+function documentForTarget(chat, channel, selection) {
+  const documents = extractSearchDocuments(chat, [channel])
+  if (channel === 'tool' && typeof selection.callId === 'string') {
+    return documents.find(document => document.key === selection.key && document.callId === selection.callId) ?? null
+  }
+  return documents.find(document => document.key === selection.key) ?? null
+}
+
+/**
+ * Resolve one Host target to a Chat match and optional highlight.
+ * @param chat - Chat target snapshot.
+ * @param target - Host target metadata.
+ * @param query - query that produced the Host hit.
+ * @returns match/highlight pair, or null when the target is not rendered.
+ */
+function resolveGlobalTargetMatch(chat, target, query) {
+  if (chat === null || chat === undefined || typeof chat !== 'object') return null
+  if (target === null || target === undefined || typeof target !== 'object') return null
+  if (typeof target.sessionId !== 'string' || !Number.isSafeInteger(target.seq)) return null
+
+  const nodes = orderedNodes(chat)
+  if (nodes.length === 0) return null
+
+  let selection = null
+  if (target.type === 'user/message') {
+    selection = findUserNode(nodes, target)
+  } else if (target.type === 'assistant/message') {
+    selection = findAssistantNode(nodes, target)
+  } else if (target.type === 'tool/call' || target.type === 'tool/result') {
+    selection = findToolNode(nodes, target)
+  }
+  if (selection === null) return null
+
+  const channel = channelForNode(selection.node)
+  const document = documentForTarget(chat, channel, selection)
+  const localMatch = matchInDocument(document, query)
+  if (localMatch !== null) {
+    return {
+      match: localMatch,
+      highlight: localMatch,
+      key: selection.key,
+      channel,
+      nodeKind: selection.node.kind,
+    }
+  }
+
+  const synthetic = {
+    id: `global-target:${target.sessionId}:${target.seq}`,
+    key: selection.key,
+    nodeKind: selection.node.kind,
+    channel,
+    role: typeof target.role === 'string' ? target.role : undefined,
+    seq: target.seq,
+    turn: Number.isSafeInteger(target.turn) ? target.turn : undefined,
+    time: Number.isFinite(target.time) ? target.time : undefined,
+    ...(selection.node.kind === 'assistant-step' ? { part: 'response' } : {}),
+    ...(selection.callId !== null && selection.callId !== undefined ? { callId: selection.callId } : {}),
+    ...(selection.callPath !== null && selection.callPath !== undefined ? { callPath: selection.callPath } : {}),
+  }
+  return {
+    match: synthetic,
+    highlight: null,
+    key: selection.key,
+    channel,
+    nodeKind: selection.node.kind,
+  }
+}
+  return { GLOBAL_TARGET_MATCH_OPTIONS, resolveGlobalTargetMatch }
+})()
+const __m5 = (() => {
 
 /**
  * DOM helpers that reveal folded Chat content before a match is positioned.
@@ -1031,7 +1280,7 @@ async function revealMatchTarget(root, match, { isCancelled = () => false } = {}
 }
   return { findMatchRow, resolveRevealedTarget, revealMatchTarget }
 })()
-const __m5 = (() => {
+const __m6 = (() => {
 
 /**
  * Conversation scroll positioning for the current find match.
@@ -1212,7 +1461,7 @@ function pinMatchScroll({ root, reapply, timeoutMs = 1500 }) {
 }
   return { SAFE_BAND_PADDING, MIN_SAFE_BAND_HEIGHT, computeSafeBand, scrollTopForCenter, scrollMatchIntoView, pinMatchScroll }
 })()
-const __m6 = (() => {
+const __m7 = (() => {
 
 /**
  * Resolve the active result after the match list changes.
@@ -1236,7 +1485,7 @@ function resolveActiveIndex(matches, activeId, fallbackIndex) {
 }
   return { resolveActiveIndex }
 })()
-const __m7 = (() => {
+const __m8 = (() => {
 
 /**
  * Styles for the header trigger and the portaled find panel.
@@ -1807,17 +2056,18 @@ const FIND_STYLES = `
 `
   return { FIND_STYLES }
 })()
-const __m8 = (() => {
+const __m9 = (() => {
   const React = __reactDefault;
   const { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = __react;
   const { DEFAULT_SEARCH_CHANNELS, SEARCH_CHANNELS } = __m0;
   const { extractSearchDocuments } = __m1;
   const { compileSearch, findMatches } = __m2;
   const { clearHighlight, highlightOccurrence, highlightStyle } = __m3;
-  const { findMatchRow, resolveRevealedTarget, revealMatchTarget } = __m4;
-  const { pinMatchScroll, scrollMatchIntoView } = __m5;
-  const { resolveActiveIndex } = __m6;
-  const { FIND_STYLES } = __m7;
+  const { GLOBAL_TARGET_MATCH_OPTIONS, resolveGlobalTargetMatch } = __m4;
+  const { findMatchRow, resolveRevealedTarget, revealMatchTarget } = __m5;
+  const { pinMatchScroll, scrollMatchIntoView } = __m6;
+  const { resolveActiveIndex } = __m7;
+  const { FIND_STYLES } = __m8;
 /**
  * React find bar for one Session header.
  *
@@ -1831,6 +2081,18 @@ const __m8 = (() => {
 
 const h = React.createElement
 const HISTORY_LOAD_DELAY_MS = 250
+const GLOBAL_JUMP_OPEN_TIMEOUT_MS = 4000
+const GLOBAL_JUMP_HISTORY_TIMEOUT_MS = 2500
+const GLOBAL_JUMP_LOAD_TIMEOUT_MS = 5000
+const GLOBAL_JUMP_TARGET_TIMEOUT_MS = 2200
+const GLOBAL_JUMP_DOM_TIMEOUT_MS = 1800
+const GLOBAL_JUMP_TOTAL_TIMEOUT_MS = 10000
+const GLOBAL_JUMP_POLL_MS = 100
+const NO_JUMP_SNAPSHOT = { request: null }
+const NO_JUMP_STORE = {
+  getSnapshot: () => NO_JUMP_SNAPSHOT,
+  subscribe: () => () => {},
+}
 
 /**
  * Locate the rendered conversation elements that belong to this header's pane.
@@ -2024,19 +2286,26 @@ function listenForUserCancel(cancel) {
  * @returns the trigger button plus an optional panel.
  */
 function FindTrigger(props) {
-  const { sessionId, host, loadOlder, useChat, useConversation, useSession, useDocumentPortal, t } = props
+  const {
+    sessionId, host, loadOlder, loadThrough, jumpStore,
+    useChat, useConversation, useSession, useDocumentPortal, t,
+  } = props
   const Portal = useDocumentPortal()
   const state = useSyncExternalStore(host.subscribe, host.getSnapshot, host.getSnapshot)
   const open = state.open
+  const jumps = jumpStore ?? NO_JUMP_STORE
+  const jumpSnapshot = useSyncExternalStore(jumps.subscribe, jumps.getSnapshot, jumps.getSnapshot)
+  const pendingJump = jumpSnapshot.request?.sessionId === sessionId ? jumpSnapshot.request : null
   // Returning null while closed keeps Chat's streaming publications from
   // re-rendering the header for a panel that is not visible.
-  const chat = useChat(snapshot => open ? snapshot : null)
+  const chat = useChat(snapshot => (open || pendingJump !== null) ? snapshot : null)
   const inheritedFolded = useConversation(snapshot => snapshot.inheritedHistoryFolded === true)
   const hasMore = useSession(snapshot => snapshot.hasMore) && !inheritedFolded
   const firstSeq = useSession(snapshot => snapshot.firstSeq)
   const loading = useSession(snapshot => snapshot.openState === 'cold' || snapshot.openState === 'loading')
   const failed = useSession(snapshot => snapshot.openState === 'error')
   const historyLoadStatus = useSession(snapshot => snapshot.historyLoadStatus)
+  const openState = useSession(snapshot => snapshot.openState)
   const [query, setQuery] = useState('')
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [wholeWord, setWholeWord] = useState(false)
@@ -2049,6 +2318,7 @@ function FindTrigger(props) {
   const [historyReadyQuery, setHistoryReadyQuery] = useState(null)
   const [activeIndex, setActiveIndex] = useState(0)
   const [jumpFailed, setJumpFailed] = useState(false)
+  const [jumpLanded, setJumpLanded] = useState(false)
   const [resultsOpen, setResultsOpen] = useState(false)
   const triggerRef = useRef(null)
   const inputRef = useRef(null)
@@ -2063,6 +2333,15 @@ function FindTrigger(props) {
   const lastOpenRequestRef = useRef(-1)
   const previousFocusRef = useRef(null)
   const wasOpenRef = useRef(false)
+  const chatRef = useRef(chat)
+  chatRef.current = chat
+  const openStateRef = useRef(openState)
+  openStateRef.current = openState
+  const historyLoadStatusRef = useRef(historyLoadStatus)
+  historyLoadStatusRef.current = historyLoadStatus
+  const openRef = useRef(open)
+  openRef.current = open
+  const suppressOpenJumpRef = useRef(false)
   const documents = useMemo(() => extractSearchDocuments(chat, channels), [chat, channels])
   const searchOptions = useMemo(() => ({ caseSensitive, wholeWord, regex }), [caseSensitive, wholeWord, regex])
   const search = useMemo(() => {
@@ -2157,6 +2436,7 @@ function FindTrigger(props) {
     wasOpenRef.current = false
     previousFocusRef.current = null
     pendingInitialJumpRef.current = false
+    suppressOpenJumpRef.current = false
     setJumpFailed(false)
     setResultsOpen(false)
     setScopeOpen(false)
@@ -2171,6 +2451,12 @@ function FindTrigger(props) {
     }
     return null
   }, [sessionId])
+  const cancelJumpRef = useRef(cancelJump)
+  cancelJumpRef.current = cancelJump
+  const clearLiveJumpRef = useRef(clearLiveJump)
+  clearLiveJumpRef.current = clearLiveJump
+  const findRootForMatchRef = useRef(findRootForMatch)
+  findRootForMatchRef.current = findRootForMatch
 
   const installMatchPin = useCallback((root, match, forQuery, token) => {
     scrollPinRef.current = pinMatchScroll({
@@ -2429,6 +2715,10 @@ function FindTrigger(props) {
       previousFocusRef.current = active instanceof Element && active !== document.body ? active : null
     }
     pendingInitialJumpRef.current = false
+    if (suppressOpenJumpRef.current) {
+      suppressOpenJumpRef.current = false
+      return
+    }
     const list = matchesRef.current
     if (queryRef.current.length === 0) {
       setJumpFailed(false)
@@ -2492,6 +2782,250 @@ function FindTrigger(props) {
     if (rowRect.top < listRect.top) list.scrollTop += rowRect.top - listRect.top
     else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom
   }, [open, position, query, resultsOpen, safeIndex, searchOptions, matches.length])
+
+  useEffect(() => {
+    if (pendingJump === null) return undefined
+    const request = pendingJump
+    setJumpLanded(false)
+    let aborted = false
+    let cancelled = false
+    let completed = false
+    let stopCancel = () => {}
+    let token = 0
+    let overallTimer = 0
+    const isStopped = () => aborted || cancelled || completed
+    const sleep = ms => new Promise(resolve => { window.setTimeout(resolve, ms) })
+    const clearOverallTimer = () => {
+      if (overallTimer === 0) return
+      window.clearTimeout(overallTimer)
+      overallTimer = 0
+    }
+    const waitFor = async (predicate, timeoutMs) => {
+      const deadline = Date.now() + timeoutMs
+      while (!isStopped() && token === jumpTokenRef.current) {
+        const value = predicate()
+        if (value !== null && value !== undefined) return value
+        if (Date.now() >= deadline) return null
+        await sleep(GLOBAL_JUMP_POLL_MS)
+      }
+      return null
+    }
+    const finish = () => {
+      completed = true
+      stopCancel()
+      clearOverallTimer()
+    }
+    const yieldRequest = () => {
+      if (completed) return
+      completed = true
+      stopCancel()
+      clearOverallTimer()
+      jumps.complete(request.id)
+    }
+    const fail = () => {
+      if (completed || isStopped()) return
+      completed = true
+      stopCancel()
+      clearOverallTimer()
+      cancelJumpRef.current()
+      clearHighlight(highlightName)
+      composingRef.current = false
+      setComposing(false)
+      setQuery(request.query)
+      queryRef.current = request.query
+      setCaseSensitive(false)
+      setWholeWord(false)
+      setRegex(false)
+      optionsRef.current = GLOBAL_TARGET_MATCH_OPTIONS
+      const channels = request.scopes.filter(scope => scope === 'text' || scope === 'tool')
+      setChannels(channels.length > 0 ? channels : ['text'])
+      activeIndexRef.current = 0
+      activeMatchIdRef.current = null
+      pendingInitialJumpRef.current = false
+      setActiveIndex(0)
+      setJumpFailed(true)
+      setJumpLanded(false)
+      setResultsOpen(false)
+      setScopeOpen(false)
+      setHistoryStoppedQuery(request.query)
+      suppressOpenJumpRef.current = true
+      host.open()
+      jumps.complete(request.id)
+    }
+    const cancel = () => {
+      if (completed || aborted) return
+      aborted = true
+      completed = true
+      stopCancel()
+      clearOverallTimer()
+      cancelJumpRef.current()
+      clearHighlight(highlightName)
+      setJumpLanded(false)
+      jumps.complete(request.id)
+    }
+    const run = async () => {
+      clearLiveJumpRef.current()
+      cancelJumpRef.current()
+      clearHighlight(highlightName)
+      token = jumpTokenRef.current
+      stopCancel = listenForUserCancel(cancel)
+      if (openRef.current && queryRef.current.length > 0) {
+        setHistoryStoppedQuery(queryRef.current)
+      }
+      const opened = await waitFor(() => {
+        const state = openStateRef.current
+        return state === 'open' ? true : state === 'error' ? false : null
+      }, GLOBAL_JUMP_OPEN_TIMEOUT_MS)
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (opened !== true) {
+        fail()
+        return
+      }
+      await waitFor(() => {
+        const status = historyLoadStatusRef.current
+        return status === 'loading' || status === 'pendingConsumption' ? null : true
+      }, GLOBAL_JUMP_HISTORY_TIMEOUT_MS)
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (typeof loadThrough === 'function') {
+        try {
+          await Promise.race([
+            loadThrough(sessionId, request.target.seq),
+            sleep(GLOBAL_JUMP_LOAD_TIMEOUT_MS),
+          ])
+        } catch {
+          // The target poll below decides whether history was enough.
+        }
+      }
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      const target = await waitFor(
+        () => resolveGlobalTargetMatch(chatRef.current, request.target, request.query),
+        GLOBAL_JUMP_TARGET_TIMEOUT_MS,
+      )
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (target === null) {
+        fail()
+        return
+      }
+      const root = await waitFor(
+        () => findRootForMatchRef.current(target.match),
+        GLOBAL_JUMP_DOM_TIMEOUT_MS,
+      )
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (root === null) {
+        fail()
+        return
+      }
+      let targetElement
+      try {
+        targetElement = await revealMatchTarget(root, target.match, {
+          isCancelled: () => isStopped() || token !== jumpTokenRef.current,
+        })
+      } catch {
+        targetElement = null
+      }
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (targetElement === null) {
+        fail()
+        return
+      }
+      let range = null
+      if (target.highlight !== null) {
+        range = highlightOccurrence(
+          targetElement,
+          request.query,
+          target.highlight.occurrence,
+          GLOBAL_TARGET_MATCH_OPTIONS,
+          highlightName,
+        )
+      }
+      const positioned = scrollMatchIntoView({
+        root,
+        trigger: triggerRef.current,
+        target: targetElement,
+        range,
+        panel: panelRef.current,
+      })
+      if (isStopped()) return
+      if (token !== jumpTokenRef.current) {
+        yieldRequest()
+        return
+      }
+      if (!positioned) {
+        fail()
+        return
+      }
+      const release = pinMatchScroll({
+        root,
+        reapply: () => {
+          if (isStopped() || token !== jumpTokenRef.current) return false
+          const againTarget = resolveRevealedTarget(root, target.match)
+          if (againTarget === null) return false
+          const againRange = target.highlight !== null
+            ? highlightOccurrence(
+              againTarget,
+              request.query,
+              target.highlight.occurrence,
+              GLOBAL_TARGET_MATCH_OPTIONS,
+              highlightName,
+            )
+            : null
+          return scrollMatchIntoView({
+            root,
+            trigger: triggerRef.current,
+            target: againTarget,
+            range: againRange,
+            panel: panelRef.current,
+          })
+        },
+      })
+      scrollPinRef.current = release
+      finish()
+      setJumpFailed(false)
+      setJumpLanded(true)
+      jumps.complete(request.id)
+    }
+    overallTimer = window.setTimeout(() => {
+      if (completed || isStopped()) return
+      fail()
+    }, GLOBAL_JUMP_TOTAL_TIMEOUT_MS)
+    void run().catch(() => {
+      if (!completed && !isStopped()) fail()
+    })
+    return () => {
+      cancelled = true
+      stopCancel()
+      clearOverallTimer()
+      if (!completed) {
+        cancelJumpRef.current()
+        clearHighlight(highlightName)
+        jumps.complete(request.id)
+      }
+    }
+  }, [pendingJump, jumps, sessionId, loadThrough, host, highlightName])
 
   const onInputKeyDown = (event) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -2923,12 +3457,3043 @@ function FindTrigger(props) {
       },
       h(SearchIcon, null),
     ),
+    h(
+      'span',
+      { className: 'dsf-sr-only', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+      jumpLanded ? t('jump.landed') : '',
+    ),
     panel,
   )
 }
   return { FindTrigger }
 })()
-const __m9 = (() => {
+const __m10 = (() => {
+
+/** Shared route identity for the Host global-search endpoint. */
+const SEARCH_ROUTE_PATH = '/session-find/search'
+  return { SEARCH_ROUTE_PATH }
+})()
+const __m11 = (() => {
+  const { SEARCH_ROUTE_PATH } = __m10;
+/**
+ * Browser transport for the plugin-owned Host search route.
+ *
+ * Requests stay same-origin and carry the browser's existing Harness session.
+ * Responses are normalized here so the React view can render malformed or
+ * older responses as a local error instead of throwing during render.
+ */
+
+/** Search request failure with a stable code the view can localize. */
+class GlobalSearchError extends Error {
+  /**
+   * @param code - stable failure code.
+   * @param status - optional HTTP status.
+   */
+  constructor(code, status = 0) {
+    super(code)
+    this.name = 'GlobalSearchError'
+    this.code = code
+    this.status = status
+  }
+}
+
+/**
+ * Whether a value is a non-empty string.
+ * @param value - value to check.
+ * @returns whether it is a non-empty string.
+ */
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0
+}
+
+/**
+ * Read a nullable string field from a response.
+ * @param value - raw field.
+ * @param field - field name for diagnostics.
+ * @returns string or null.
+ */
+function nullableString(value, field) {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') {
+    throw new GlobalSearchError(`invalid-response:${field}`)
+  }
+  return value
+}
+
+/**
+ * Normalize one Host event match.
+ * @param value - raw match.
+ * @returns clean match metadata.
+ */
+function normalizeMatch(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new GlobalSearchError('invalid-response:match')
+  }
+  if (!Number.isSafeInteger(value.seq) || value.seq < 0) {
+    throw new GlobalSearchError('invalid-response:seq')
+  }
+  if (!nonEmptyString(value.type) || !nonEmptyString(value.channel) || !nonEmptyString(value.role)) {
+    throw new GlobalSearchError('invalid-response:match-kind')
+  }
+  if (typeof value.snippet !== 'string' || !Number.isFinite(value.time)) {
+    throw new GlobalSearchError('invalid-response:match-content')
+  }
+  return {
+    seq: value.seq,
+    type: value.type,
+    channel: value.channel,
+    role: value.role,
+    snippet: value.snippet,
+    time: value.time,
+  }
+}
+
+/**
+ * Normalize one grouped Session result.
+ * @param value - raw group.
+ * @returns clean group metadata.
+ */
+function normalizeGroup(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new GlobalSearchError('invalid-response:group')
+  }
+  if (!nonEmptyString(value.sessionId) || !Array.isArray(value.matches)) {
+    throw new GlobalSearchError('invalid-response:group')
+  }
+  if (typeof value.archived !== 'boolean' || typeof value.hasMoreMatches !== 'boolean') {
+    throw new GlobalSearchError('invalid-response:group-flags')
+  }
+  const matches = value.matches.map(normalizeMatch)
+  return {
+    sessionId: value.sessionId,
+    title: nullableString(value.title, 'title'),
+    cwd: nullableString(value.cwd, 'cwd'),
+    archived: value.archived,
+    workspaceId: nullableString(value.workspaceId, 'workspaceId'),
+    workspaceTitle: nullableString(value.workspaceTitle, 'workspaceTitle'),
+    matches,
+    matchCount: matches.length,
+    hasMoreMatches: value.hasMoreMatches,
+  }
+}
+
+/**
+ * Normalize a search page response.
+ * @param payload - parsed response JSON.
+ * @returns clean grouped page.
+ */
+function normalizeSearchResponse(payload) {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new GlobalSearchError('invalid-response')
+  }
+  if (!Array.isArray(payload.groups)) {
+    throw new GlobalSearchError('invalid-response:groups')
+  }
+  const nextCursor = payload.nextCursor === undefined || payload.nextCursor === null
+    ? null
+    : payload.nextCursor
+  if (nextCursor !== null && !nonEmptyString(nextCursor)) {
+    throw new GlobalSearchError('invalid-response:cursor')
+  }
+  return {
+    groups: payload.groups.map(normalizeGroup),
+    nextCursor,
+  }
+}
+
+/**
+ * Normalize target metadata returned by the Host.
+ * @param payload - parsed response JSON.
+ * @returns clean target metadata.
+ */
+function normalizeResolveResponse(payload) {
+  const target = payload?.target
+  if (target === null || target === undefined || typeof target !== 'object' || Array.isArray(target)) {
+    throw new GlobalSearchError('invalid-response:target')
+  }
+  if (!nonEmptyString(target.sessionId) || !Number.isSafeInteger(target.seq) || target.seq < 0) {
+    throw new GlobalSearchError('invalid-response:target')
+  }
+  if (!nonEmptyString(target.type) || !nonEmptyString(target.channel) || !nonEmptyString(target.role)) {
+    throw new GlobalSearchError('invalid-response:target-kind')
+  }
+  const clean = {
+    sessionId: target.sessionId,
+    seq: target.seq,
+    type: target.type,
+    channel: target.channel,
+    role: target.role,
+  }
+  if (Number.isSafeInteger(target.turn)) clean.turn = target.turn
+  if (Number.isSafeInteger(target.step)) clean.step = target.step
+  if (nonEmptyString(target.callId)) clean.callId = target.callId
+  if (nonEmptyString(target.sourceKind)) clean.sourceKind = target.sourceKind
+  if (Number.isFinite(target.time)) clean.time = target.time
+  return clean
+}
+
+/**
+ * Map an HTTP status to a stable fallback code.
+ * @param status - HTTP status.
+ * @returns code used when the response has no structured error.
+ */
+function fallbackCode(status) {
+  if (status === 401) return 'unauthenticated'
+  if (status === 403) return 'permission-denied'
+  if (status === 404) return 'not-found'
+  if (status === 409) return 'conflict'
+  if (status === 413) return 'payload-too-large'
+  if (status >= 500) return 'search-failed'
+  if (status >= 400) return 'bad-request'
+  return 'invalid-response'
+}
+
+/**
+ * Send one authenticated same-origin request to the Host route.
+ * @param body - JSON body, including its action.
+ * @param signal - optional cancellation.
+ * @returns parsed JSON payload.
+ */
+async function postJson(body, signal) {
+  if (typeof fetch !== 'function') {
+    throw new GlobalSearchError('unavailable')
+  }
+  let response
+  try {
+    response = await fetch(SEARCH_ROUTE_PATH, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal,
+    })
+  } catch (error) {
+    if (signal?.aborted === true || error?.name === 'AbortError') throw error
+    throw new GlobalSearchError('network')
+  }
+
+  let payload = null
+  try {
+    payload = await response.json()
+  } catch (error) {
+    if (signal?.aborted === true || error?.name === 'AbortError') throw error
+    if (response.ok) throw new GlobalSearchError('invalid-response', response.status)
+    throw new GlobalSearchError(fallbackCode(response.status), response.status)
+  }
+  if (!response.ok) {
+    const code = typeof payload?.error?.code === 'string' && payload.error.code.length > 0
+      ? payload.error.code
+      : fallbackCode(response.status)
+    throw new GlobalSearchError(code, response.status)
+  }
+  return payload
+}
+
+/**
+ * Fetch one grouped global-search page.
+ * @param request - validated search request without the action field.
+ * @param signal - optional cancellation.
+ * @returns normalized grouped page.
+ */
+async function fetchGlobalSearch(request, signal) {
+  const payload = await postJson({ action: 'search', ...request }, signal)
+  return normalizeSearchResponse(payload)
+}
+
+/**
+ * Resolve one matched Host event to Chat navigation metadata.
+ * @param request - Session id and event sequence.
+ * @param signal - optional cancellation.
+ * @returns normalized target metadata.
+ */
+async function resolveGlobalTarget(request, signal) {
+  const payload = await postJson({ action: 'resolve', ...request }, signal)
+  const target = normalizeResolveResponse(payload)
+  if (target.sessionId !== request.sessionId || target.seq !== request.seq) {
+    throw new GlobalSearchError('invalid-response:target-mismatch')
+  }
+  return target
+}
+  return { GlobalSearchError, normalizeSearchResponse, normalizeResolveResponse, fetchGlobalSearch, resolveGlobalTarget }
+})()
+const __m12 = (() => {
+  const { fetchGlobalSearch, GlobalSearchError } = __m11;
+/**
+ * External store for the global-search view.
+ *
+ * The dedicated view is an ordinary main-panel occupant, so it unmounts when
+ * the reader opens a Session. Query text, filters, and results live here
+ * instead of in component state so returning to the view restores the search
+ * without writing query text to disk. Search requests are cancelled when the
+ * query or filters change, and an explicit Cancel leaves a visible state
+ * rather than silently dropping progress.
+ */
+
+/** Canonical content scopes. */
+const GLOBAL_SEARCH_SCOPE_ORDER = ['text', 'tool']
+
+/** Scopes selected in a fresh view. */
+const DEFAULT_GLOBAL_SEARCH_SCOPES = ['text']
+
+/** Delay between the last keystroke and a live search request. */
+const GLOBAL_SEARCH_DEBOUNCE_MS = 300
+
+/**
+ * Keep only known scopes in canonical order.
+ * @param scopes - requested scopes.
+ * @returns canonical scopes.
+ */
+function canonicalScopes(scopes) {
+  if (!Array.isArray(scopes)) return []
+  return GLOBAL_SEARCH_SCOPE_ORDER.filter(scope => scopes.includes(scope))
+}
+
+/**
+ * Build a fresh filter state.
+ * @returns filter object.
+ */
+function emptyFilters() {
+  return {
+    workspaceId: null,
+    includeArchived: false,
+    includeSessionIds: [],
+    excludeSessionIds: [],
+  }
+}
+
+/**
+ * Compare two string arrays in order.
+ * @param left - first array.
+ * @param right - second array.
+ * @returns whether they are equal.
+ */
+function sameArray(left, right) {
+  return left.length === right.length && left.every((value, index) => value === right[index])
+}
+
+/**
+ * Compare two normalized filter objects.
+ * @param left - first filter.
+ * @param right - second filter.
+ * @returns whether every field is equal.
+ */
+function sameFilters(left, right) {
+  return left.workspaceId === right.workspaceId
+    && left.includeArchived === right.includeArchived
+    && sameArray(left.includeSessionIds, right.includeSessionIds)
+    && sameArray(left.excludeSessionIds, right.excludeSessionIds)
+}
+
+/**
+ * Remove selected Session ids that are no longer eligible under a new filter.
+ * @param ids - current selected ids.
+ * @param eligibleIds - eligible ids, or null to skip pruning.
+ * @returns pruned ids.
+ */
+function pruneIds(ids, eligibleIds) {
+  if (!Array.isArray(eligibleIds)) return ids
+  const eligible = new Set(eligibleIds)
+  return ids.filter(id => eligible.has(id))
+}
+
+/**
+ * Turn a thrown request failure into the store's bounded error record.
+ * @param error - thrown failure.
+ * @returns error code and optional status.
+ */
+function errorRecord(error) {
+  const code = typeof error?.code === 'string' && error.code.length > 0
+    ? error.code
+    : error instanceof GlobalSearchError
+      ? error.code
+      : 'search-failed'
+  const status = Number.isInteger(error?.status) ? error.status : 0
+  return status > 0 ? { code, status } : { code }
+}
+
+/**
+ * Validate one injected/normalized page.
+ * @param page - search result.
+ * @returns whether the page is usable.
+ */
+function isPage(page) {
+  return page !== null
+    && typeof page === 'object'
+    && Array.isArray(page.groups)
+    && (page.nextCursor === null
+      || (typeof page.nextCursor === 'string' && page.nextCursor.length > 0))
+}
+
+/**
+ * Create the global-search store.
+ * @param options - optional search function and debounce delay for tests.
+ * @returns external store.
+ */
+function createGlobalSearchStore(options = {}) {
+  const search = typeof options.search === 'function' ? options.search : fetchGlobalSearch
+  const debounceMs = Number.isFinite(options.debounceMs)
+    ? Math.max(0, options.debounceMs)
+    : GLOBAL_SEARCH_DEBOUNCE_MS
+
+  let snapshot = {
+    query: '',
+    scopes: [...DEFAULT_GLOBAL_SEARCH_SCOPES],
+    filters: emptyFilters(),
+    status: 'idle',
+    error: null,
+    errorPhase: null,
+    groups: [],
+    nextCursor: null,
+    resultQuery: '',
+    resultScopes: [...DEFAULT_GLOBAL_SEARCH_SCOPES],
+    focusPending: false,
+  }
+  const listeners = new Set()
+  let timer
+    let pendingDebounceResolve = null
+    let active = null
+    let generation = 0
+    let scrollMemory = 0
+    let focusMemory = null
+
+  const emit = () => {
+    for (const listener of [...listeners]) listener()
+  }
+  const update = (patch) => {
+    snapshot = { ...snapshot, ...patch }
+    emit()
+  }
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+  const resolveDebounce = () => {
+    const resolve = pendingDebounceResolve
+    pendingDebounceResolve = null
+    resolve?.()
+  }
+  const stopActive = () => {
+    const current = active
+    active = null
+    current?.controller?.abort()
+  }
+  const invalidate = () => {
+    clearTimer()
+    resolveDebounce()
+    stopActive()
+    generation += 1
+    return generation
+  }
+
+  /**
+   * Build the request for the current query, scopes, filters, and cursor.
+   * @param state - store state.
+   * @param cursor - optional page cursor.
+   * @returns request body without the action field.
+   */
+  const buildRequest = (state, cursor) => {
+    const filters = state.filters
+    return {
+      query: state.query.trim(),
+      scopes: canonicalScopes(state.scopes),
+      includeSessionIds: filters.includeSessionIds.length === 0
+        ? null
+        : [...filters.includeSessionIds].sort(),
+      excludeSessionIds: [...filters.excludeSessionIds].sort(),
+      workspaceId: filters.workspaceId,
+      includeArchived: filters.includeArchived,
+      cursor: cursor ?? null,
+    }
+  }
+
+  /**
+   * Perform one fresh search after the caller has updated the query or filters.
+   * @param debounce - whether to wait for typing to settle.
+   * @returns completion of the request or its cancellation.
+   */
+  const startNewSearch = ({ debounce }) => {
+    const token = invalidate()
+    const current = snapshot
+    const query = current.query.trim()
+    const scopes = canonicalScopes(current.scopes)
+    if (query.length === 0 || scopes.length === 0) {
+      update({
+        status: 'idle',
+        error: null,
+        errorPhase: null,
+        groups: [],
+        nextCursor: null,
+        resultQuery: query,
+        resultScopes: scopes,
+      })
+      return Promise.resolve()
+    }
+    const request = buildRequest(current, null)
+    update({
+      status: 'loading',
+      error: null,
+      errorPhase: null,
+      groups: [],
+      nextCursor: null,
+      resultQuery: query,
+      resultScopes: scopes,
+    })
+    if (debounce && debounceMs > 0) {
+      return new Promise(resolve => {
+        pendingDebounceResolve = resolve
+        timer = setTimeout(() => {
+          timer = undefined
+          pendingDebounceResolve = null
+          void executeSearch(token, request).then(resolve, resolve)
+        }, debounceMs)
+      })
+    }
+    return executeSearch(token, request)
+  }
+
+  /**
+   * Execute and install one fresh search.
+   * @param token - generation token.
+   * @param request - request body.
+   * @returns completion.
+   */
+  const executeSearch = async (token, request) => {
+    const controller = new AbortController()
+    active = { kind: 'search', token, controller }
+    try {
+      const page = await search(request, controller.signal)
+      if (token !== generation) return
+      if (!isPage(page)) {
+        update({
+          status: 'error',
+          error: { code: 'invalid-response' },
+          errorPhase: 'search',
+          groups: [],
+          nextCursor: null,
+        })
+        return
+      }
+      update({
+        status: 'ready',
+        error: null,
+        errorPhase: null,
+        groups: page.groups,
+        nextCursor: page.nextCursor,
+      })
+    } catch (error) {
+      if (token !== generation || controller.signal.aborted || error?.name === 'AbortError') return
+      update({
+        status: 'error',
+        error: errorRecord(error),
+        errorPhase: 'search',
+        groups: [],
+        nextCursor: null,
+      })
+    } finally {
+      if (active?.controller === controller) active = null
+    }
+  }
+
+  /**
+   * Execute and append one continuation page.
+   * @param token - generation token.
+   * @param request - request body.
+   * @param usedCursor - cursor that produced this page.
+   * @returns completion.
+   */
+  const executeLoadMore = async (token, request, usedCursor) => {
+    const controller = new AbortController()
+    active = { kind: 'loadMore', token, controller }
+    try {
+      const page = await search(request, controller.signal)
+      if (token !== generation) return
+      if (!isPage(page)) {
+        update({ status: 'ready', error: { code: 'invalid-response' }, errorPhase: 'loadMore' })
+        return
+      }
+      if (page.nextCursor === usedCursor) {
+        update({
+          status: 'error',
+          error: { code: 'cursor-expired' },
+          errorPhase: 'search',
+          groups: [],
+          nextCursor: null,
+        })
+        return
+      }
+      const seen = new Set(snapshot.groups.map(group => group.sessionId))
+      const appended = page.groups.filter(group => !seen.has(group.sessionId))
+      update({
+        status: 'ready',
+        error: null,
+        errorPhase: null,
+        groups: [...snapshot.groups, ...appended],
+        nextCursor: page.nextCursor,
+      })
+    } catch (error) {
+      if (token !== generation || controller.signal.aborted || error?.name === 'AbortError') return
+      const record = errorRecord(error)
+      if (record.code === 'cursor-expired') {
+        update({
+          status: 'error',
+          error: record,
+          errorPhase: 'search',
+          groups: [],
+          nextCursor: null,
+        })
+      } else {
+        update({ status: 'ready', error: record, errorPhase: 'loadMore' })
+      }
+    } finally {
+      if (active?.controller === controller) active = null
+    }
+  }
+
+  /**
+   * Set the query and schedule a debounced search.
+   * @param value - new query.
+   * @returns completion of the resulting search, if any.
+   */
+  const setQuery = (value) => {
+    const next = typeof value === 'string' ? value : ''
+    if (next === snapshot.query) return Promise.resolve()
+    update({ query: next })
+    return startNewSearch({ debounce: true })
+  }
+
+  /**
+   * Replace the selected scopes and search immediately.
+   * @param scopes - requested scopes.
+   * @returns completion.
+   */
+  const setScopes = (scopes) => {
+    const next = canonicalScopes(scopes)
+    if (sameArray(next, snapshot.scopes)) return Promise.resolve()
+    update({ scopes: next })
+    return startNewSearch({ debounce: false })
+  }
+
+  /**
+   * Toggle one content scope.
+   * @param scope - scope id.
+   * @returns completion.
+   */
+  const toggleScope = (scope) => {
+    if (!GLOBAL_SEARCH_SCOPE_ORDER.includes(scope)) return Promise.resolve()
+    const next = snapshot.scopes.includes(scope)
+      ? snapshot.scopes.filter(value => value !== scope)
+      : canonicalScopes([...snapshot.scopes, scope])
+    return setScopes(next)
+  }
+
+  /**
+   * Search immediately with the current query and filters.
+   * @returns completion.
+   */
+  const runNow = () => startNewSearch({ debounce: false })
+
+  /**
+   * Retry a failed fresh search.
+   * @returns completion.
+   */
+  const retrySearch = () => startNewSearch({ debounce: false })
+
+  /**
+   * Load the next page without clearing current results.
+   * @returns completion.
+   */
+  const loadMore = () => {
+    const current = snapshot
+    if (current.status !== 'ready' || current.nextCursor === null) return Promise.resolve()
+    const token = invalidate()
+    const request = buildRequest(current, current.nextCursor)
+    update({ status: 'loadingMore', error: null, errorPhase: null })
+    return executeLoadMore(token, request, current.nextCursor)
+  }
+
+  /**
+   * Retry a failed continuation without clearing current results.
+   * @returns completion.
+   */
+  const retryLoadMore = () => loadMore()
+
+  /**
+   * Dismiss an inline continuation failure without discarding loaded results.
+   * @returns nothing.
+   */
+  const dismissError = () => {
+    if (snapshot.errorPhase !== 'loadMore') return
+    update({ error: null, errorPhase: null })
+  }
+
+  /**
+   * Cancel a pending debounce or in-flight request.
+   * @returns nothing.
+   */
+  const cancel = () => {
+    if (snapshot.status === 'loading') {
+      invalidate()
+      update({
+        status: 'cancelled',
+        error: null,
+        errorPhase: null,
+        groups: [],
+        nextCursor: null,
+      })
+      return
+    }
+    if (snapshot.status === 'loadingMore') {
+      invalidate()
+      update({ status: 'ready', error: null, errorPhase: null })
+    }
+  }
+
+  /**
+   * Update one filter while preserving selected sessions that remain eligible.
+   * @param patch - new workspace/archive fields.
+   * @param eligibleIds - selected Session ids to keep, or null to skip pruning.
+   * @returns completion.
+   */
+  const applyFilters = (patch, eligibleIds) => {
+    const current = snapshot.filters
+    const next = {
+      ...current,
+      ...patch,
+      includeSessionIds: pruneIds(current.includeSessionIds, eligibleIds),
+      excludeSessionIds: pruneIds(current.excludeSessionIds, eligibleIds),
+    }
+    if (sameFilters(current, next)) return Promise.resolve()
+    update({ filters: next })
+    return startNewSearch({ debounce: false })
+  }
+
+  /**
+   * Select one workspace, or null for all workspaces.
+   * @param workspaceId - workspace id or null.
+   * @param eligibleIds - selected sessions to keep.
+   * @returns completion.
+   */
+  const setWorkspace = (workspaceId, eligibleIds) => {
+    const next = typeof workspaceId === 'string' && workspaceId.length > 0 ? workspaceId : null
+    return applyFilters({ workspaceId: next }, eligibleIds)
+  }
+
+  /**
+   * Toggle archived-session visibility.
+   * @param value - whether archived sessions are searchable.
+   * @param eligibleIds - selected sessions to keep.
+   * @returns completion.
+   */
+  const setIncludeArchived = (value, eligibleIds) => {
+    return applyFilters({ includeArchived: value === true }, eligibleIds)
+  }
+
+  /**
+   * Toggle one Session in the include list.
+   * @param sessionId - Session id.
+   * @returns completion.
+   */
+  const toggleIncludeSession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return Promise.resolve()
+    const filters = snapshot.filters
+    const included = filters.includeSessionIds.includes(sessionId)
+    const includeSessionIds = included
+      ? filters.includeSessionIds.filter(id => id !== sessionId)
+      : [...filters.includeSessionIds, sessionId]
+    const excludeSessionIds = included
+      ? filters.excludeSessionIds
+      : filters.excludeSessionIds.filter(id => id !== sessionId)
+    if (sameFilters(filters, { ...filters, includeSessionIds, excludeSessionIds })) return Promise.resolve()
+    update({ filters: { ...filters, includeSessionIds, excludeSessionIds } })
+    return startNewSearch({ debounce: false })
+  }
+
+  /**
+   * Toggle one Session in the exclude list.
+   * @param sessionId - Session id.
+   * @returns completion.
+   */
+  const toggleExcludeSession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return Promise.resolve()
+    const filters = snapshot.filters
+    const excluded = filters.excludeSessionIds.includes(sessionId)
+    const excludeSessionIds = excluded
+      ? filters.excludeSessionIds.filter(id => id !== sessionId)
+      : [...filters.excludeSessionIds, sessionId]
+    const includeSessionIds = excluded
+      ? filters.includeSessionIds
+      : filters.includeSessionIds.filter(id => id !== sessionId)
+    if (sameFilters(filters, { ...filters, includeSessionIds, excludeSessionIds })) return Promise.resolve()
+    update({ filters: { ...filters, includeSessionIds, excludeSessionIds } })
+    return startNewSearch({ debounce: false })
+  }
+
+  /**
+   * Remove one Session from both selected-session lists.
+   * @param sessionId - Session id.
+   * @returns completion.
+   */
+  const removeSessionFilter = (sessionId) => {
+    const filters = snapshot.filters
+    const includeSessionIds = filters.includeSessionIds.filter(id => id !== sessionId)
+    const excludeSessionIds = filters.excludeSessionIds.filter(id => id !== sessionId)
+    if (sameArray(filters.includeSessionIds, includeSessionIds)
+      && sameArray(filters.excludeSessionIds, excludeSessionIds)) return Promise.resolve()
+    update({ filters: { ...filters, includeSessionIds, excludeSessionIds } })
+    return startNewSearch({ debounce: false })
+  }
+
+  /**
+   * Clear only selected-session filters.
+   * @returns completion.
+   */
+  const clearSessionFilters = () => {
+    const filters = snapshot.filters
+    if (filters.includeSessionIds.length === 0 && filters.excludeSessionIds.length === 0) return Promise.resolve()
+    update({ filters: { ...filters, includeSessionIds: [], excludeSessionIds: [] } })
+    return startNewSearch({ debounce: false })
+  }
+
+  /**
+   * Clear workspace and archived-visibility filters as well as selected Sessions.
+   * @returns completion.
+   */
+  const clearFilters = () => {
+    if (sameFilters(snapshot.filters, emptyFilters())) return Promise.resolve()
+    update({ filters: emptyFilters() })
+    return startNewSearch({ debounce: false })
+  }
+
+  /**
+   * Ask the mounted view to focus its query field on its next render.
+   * @returns nothing.
+   */
+  const requestFocus = () => {
+    if (!snapshot.focusPending) update({ focusPending: true })
+  }
+
+  /**
+   * Mark the focus request handled.
+   * @returns nothing.
+   */
+  const consumeFocus = () => {
+    if (snapshot.focusPending) update({ focusPending: false })
+  }
+
+  /**
+   * Stop all work and drop subscribers when the plugin unloads.
+   * @returns nothing.
+   */
+    const dispose = () => {
+      invalidate()
+      listeners.clear()
+      scrollMemory = 0
+      focusMemory = null
+    }
+
+    const getScrollMemory = () => scrollMemory
+    const setScrollMemory = (value) => {
+      scrollMemory = typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+    }
+    const getFocusMemory = () => focusMemory
+    const setFocusMemory = (value) => {
+      focusMemory = typeof value === 'string' && value.length > 0 ? value : null
+    }
+
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    setQuery,
+    setScopes,
+    toggleScope,
+    runNow,
+    retrySearch,
+    loadMore,
+    retryLoadMore,
+    dismissError,
+    cancel,
+    setWorkspace,
+    setIncludeArchived,
+    toggleIncludeSession,
+    toggleExcludeSession,
+    removeSessionFilter,
+    clearSessionFilters,
+    clearFilters,
+      requestFocus,
+      consumeFocus,
+      getScrollMemory,
+      setScrollMemory,
+      getFocusMemory,
+      setFocusMemory,
+      dispose,
+  }
+}
+  return { GLOBAL_SEARCH_SCOPE_ORDER, DEFAULT_GLOBAL_SEARCH_SCOPES, GLOBAL_SEARCH_DEBOUNCE_MS, createGlobalSearchStore }
+})()
+const __m13 = (() => {
+  const React = __reactDefault;
+/**
+ * Small stroke icons for the global-search panel and its sidebar entry.
+ *
+ * `GlobalSearchIcon` intentionally accepts the sidebar's size and active props
+ * as well as its use as an ordinary inline icon.
+ */
+
+const h = React.createElement
+
+/**
+ * Search icon used by the sidebar panel list and the search form.
+ * @param props - optional size and sidebar active flag.
+ * @returns magnifier SVG.
+ */
+function GlobalSearchIcon({ size = 16 } = {}) {
+  return h(
+    'svg',
+    {
+      viewBox: '0 0 24 24',
+      width: size,
+      height: size,
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.7,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+      focusable: 'false',
+      style: { display: 'block' },
+    },
+    h('circle', { cx: 10.5, cy: 10.5, r: 6.25 }),
+    h('path', { d: 'm15.2 15.2 4.8 4.8' }),
+  )
+}
+
+/**
+ * Close or clear glyph.
+ * @param props - optional size.
+ * @returns cross SVG.
+ */
+function CloseGlyph({ size = 16 } = {}) {
+  return h(
+    'svg',
+    {
+      viewBox: '0 0 24 24',
+      width: size,
+      height: size,
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.7,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+      focusable: 'false',
+    },
+    h('path', { d: 'M6 6l12 12M18 6 6 18' }),
+  )
+}
+
+/**
+ * Disclosure chevron.
+ * @param props - direction and optional size.
+ * @returns chevron SVG.
+ */
+function ChevronGlyph({ direction = 'down', size = 16 } = {}) {
+  return h(
+    'svg',
+    {
+      viewBox: '0 0 24 24',
+      width: size,
+      height: size,
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.7,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+      focusable: 'false',
+    },
+    h('path', { d: direction === 'up' ? 'm6 14 6-6 6 6' : 'm6 10 6 6 6-6' }),
+  )
+}
+
+/**
+ * Error or warning notice glyph.
+ * @param props - optional size.
+ * @returns circled exclamation SVG.
+ */
+function NoticeGlyph({ size = 18 } = {}) {
+  return h(
+    'svg',
+    {
+      viewBox: '0 0 24 24',
+      width: size,
+      height: size,
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.7,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+      focusable: 'false',
+    },
+    h('circle', { cx: 12, cy: 12, r: 8 }),
+    h('path', { d: 'M12 7.5v5.2' }),
+    h('circle', { cx: 12, cy: 16.5, r: 0.8, fill: 'currentColor', stroke: 'none' }),
+  )
+}
+  return { GlobalSearchIcon, CloseGlyph, ChevronGlyph, NoticeGlyph }
+})()
+const __m14 = (() => {
+
+/**
+ * Pure projection of Session-list and Workspace state into the search view's
+ * Session picker and searchable-Session ids.
+ */
+
+/**
+ * Whether a Session summary belongs on the global-search Session surface.
+ * Mirrors the Host's visible-row policy: a working directory, no subagent or
+ * side-chat row, and not an empty draft.
+ * @param summary - Client Session summary.
+ * @returns whether the Session is searchable.
+ */
+function isSearchableSummary(summary) {
+  if (summary === null || summary === undefined || typeof summary !== 'object') return false
+  if (summary.blank === true) return false
+  if (summary.origin === 'subagent' || summary.origin === 'side') return false
+  return summary.cwd !== undefined && summary.cwd !== null
+}
+
+/**
+ * Collect the eligible Sessions for the current workspace/archive filters.
+ * @param sessionState - Client Session list snapshot.
+ * @param workspaceState - Client Workspace snapshot.
+ * @param filters - selected workspace id and archived visibility.
+ * @returns ordered rows, eligible ids, and workspace items.
+ */
+function collectSearchableSessions(sessionState, workspaceState, filters) {
+  const ids = Array.isArray(sessionState?.ids) ? sessionState.ids : []
+  const byId = sessionState?.byId ?? {}
+  const workspaceItems = Array.isArray(workspaceState?.items) ? workspaceState.items : []
+  const archivedIds = new Set(
+    Array.isArray(workspaceState?.archivedSessionIds)
+      ? workspaceState.archivedSessionIds.map(String)
+      : [],
+  )
+  const workspaceBySession = new Map()
+  for (const workspace of workspaceItems) {
+    for (const sessionId of workspace.sessionIds ?? []) {
+      const id = String(sessionId)
+      if (!workspaceBySession.has(id)) workspaceBySession.set(id, workspace)
+    }
+  }
+  const selectedWorkspace = filters?.workspaceId === null || filters?.workspaceId === undefined
+    ? null
+    : workspaceItems.find(workspace => String(workspace.workspaceId) === filters.workspaceId) ?? null
+  const selectedWorkspaceIds = new Set(
+    selectedWorkspace === null ? [] : (selectedWorkspace.sessionIds ?? []).map(String),
+  )
+
+  const rows = []
+  for (const rawId of ids) {
+    const id = String(rawId)
+    const summary = byId[id]
+    if (!isSearchableSummary(summary)) continue
+    const archived = archivedIds.has(id)
+    if (filters?.includeArchived !== true && archived) continue
+    if (filters?.workspaceId !== null && filters?.workspaceId !== undefined) {
+      if (selectedWorkspace === null || !selectedWorkspaceIds.has(id)) continue
+    }
+    rows.push({
+      id,
+      summary,
+      archived,
+      title: typeof summary.title === 'string' ? summary.title.trim() : '',
+      workspace: workspaceBySession.get(id) ?? null,
+    })
+  }
+  rows.sort((left, right) => {
+    const leftTime = typeof left.summary.updatedAt === 'number' ? left.summary.updatedAt : 0
+    const rightTime = typeof right.summary.updatedAt === 'number' ? right.summary.updatedAt : 0
+    return rightTime - leftTime
+  })
+  return {
+    rows,
+    ids: rows.map(row => row.id),
+    byId: new Map(rows.map(row => [row.id, row])),
+    workspaceItems,
+  }
+}
+
+/**
+ * Filter picker rows by a case-insensitive title/path/workspace query.
+ * @param rows - eligible rows.
+ * @param term - picker search text.
+ * @returns matching rows.
+ */
+function filterSessionRows(rows, term) {
+  const needle = typeof term === 'string' ? term.trim().toLowerCase() : ''
+  if (needle.length === 0) return rows
+  return rows.filter((row) => {
+    const haystack = [
+      row.title,
+      row.workspace?.title ?? '',
+      row.workspace?.path ?? '',
+      row.summary.cwd ?? '',
+      row.id,
+    ].join('\n').toLowerCase()
+    return haystack.includes(needle)
+  })
+}
+  return { collectSearchableSessions, filterSessionRows }
+})()
+const __m15 = (() => {
+
+/**
+ * Global-search view styles.
+ *
+ * Every selector is scoped below `.dsf-global-view` and every color comes from
+ * a DSH alias token so the view follows light, dark, and system themes.
+ */
+const GLOBAL_STYLES = `
+.dsf-global-view {
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: clamp(18px, 3.4vw, 40px) clamp(14px, 3.2vw, 40px) 48px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  box-sizing: border-box;
+  scrollbar-color: var(--dsw-alias-scrollbar-bg-l2) transparent;
+}
+.dsf-global-view *,
+.dsf-global-view *::before,
+.dsf-global-view *::after {
+  box-sizing: border-box;
+}
+.dsf-global-view button,
+.dsf-global-view input,
+.dsf-global-view select {
+  font: inherit;
+}
+.dsf-global-view button {
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.dsf-global-view button:disabled { cursor: default; }
+.dsf-global-view :focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+.dsf-global-shell {
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+}
+.dsf-global-header { margin-bottom: 18px; }
+.dsf-global-title {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+.dsf-global-description {
+  max-width: 760px;
+  margin: 7px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.dsf-global-search {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dsf-global-search-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+.dsf-global-search-box {
+  display: flex;
+  flex: 1 1 260px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 42px;
+  padding: 0 8px 0 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.dsf-global-search-box:focus-within {
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 1px var(--dsw-alias-state-business-primary);
+}
+.dsf-global-search-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsf-global-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 1.4;
+}
+.dsf-global-input:focus-visible { outline: none; }
+.dsf-global-input::placeholder { color: var(--dsw-alias-label-tertiary); opacity: 1; }
+.dsf-global-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsf-global-icon-button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.dsf-global-button,
+.dsf-global-search-submit,
+.dsf-global-filter-button,
+.dsf-global-session-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.dsf-global-button {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.dsf-global-button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsf-global-button:disabled { opacity: 0.55; }
+.dsf-global-search-submit {
+  flex: 0 0 auto;
+  min-height: 42px;
+  padding: 0 18px;
+  border: 0;
+  background: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-label-on-color);
+  font-size: 13px;
+  font-weight: 600;
+}
+.dsf-global-search-submit:hover:not(:disabled) {
+  background: var(--dsw-alias-button-primary-hover);
+}
+.dsf-global-search-submit:disabled { opacity: 0.5; }
+.dsf-global-search-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.dsf-global-scopes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dsf-global-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+.dsf-global-scope:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.dsf-global-scope[aria-pressed="true"] {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsf-global-scope-dot {
+  width: 6px;
+  height: 6px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+.dsf-global-scope[aria-pressed="true"] .dsf-global-scope-dot {
+  background: currentColor;
+}
+.dsf-global-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 16px;
+  padding: 11px 12px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsf-global-filter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.dsf-global-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.dsf-global-field-label {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.dsf-global-select {
+  min-width: 150px;
+  max-width: 260px;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+}
+.dsf-global-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.dsf-global-check-input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--dsw-alias-state-business-primary);
+}
+.dsf-global-filter-button {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+}
+.dsf-global-filter-button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsf-global-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1;
+}
+.dsf-global-text-button {
+  min-height: 28px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.dsf-global-text-button:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.dsf-global-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.dsf-global-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 0 3px 0 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+}
+.dsf-global-chip[data-mode="include"] { border-color: var(--dsw-alias-state-business-primary); }
+.dsf-global-chip[data-mode="exclude"] { border-color: var(--dsw-alias-state-warn-primary); }
+.dsf-global-chip-mode {
+  color: var(--dsw-alias-label-tertiary);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dsf-global-chip[data-mode="exclude"] .dsf-global-chip-mode { color: var(--dsw-alias-state-warn-label); }
+.dsf-global-chip-title {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+}
+.dsf-global-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsf-global-chip-remove:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.dsf-global-session-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+.dsf-global-picker-help {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.dsf-global-session-picker-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dsf-global-session-search {
+  display: flex;
+  flex: 1 1 220px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsf-global-session-search:focus-within { border-color: var(--dsw-alias-state-business-primary); }
+.dsf-global-session-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+}
+.dsf-global-session-search-input::placeholder { color: var(--dsw-alias-label-tertiary); opacity: 1; }
+.dsf-global-session-list {
+  max-height: 260px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  scrollbar-color: var(--dsw-alias-scrollbar-bg-l2) transparent;
+}
+.dsf-global-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 7px 2px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1);
+}
+.dsf-global-session-row:first-child { border-top: 0; }
+.dsf-global-session-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.dsf-global-session-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.dsf-global-session-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  font-weight: 550;
+}
+.dsf-global-session-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+}
+.dsf-global-session-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+.dsf-global-session-action {
+  min-height: 28px;
+  padding: 0 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+}
+.dsf-global-session-action[data-action="include"][aria-pressed="true"] {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsf-global-session-action[data-action="exclude"][aria-pressed="true"] {
+  border-color: var(--dsw-alias-state-warn-primary);
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-state-warn-label);
+}
+.dsf-global-picker-empty { padding: 8px 2px 3px; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.dsf-global-results {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin-top: 18px;
+}
+.dsf-global-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+}
+.dsf-global-summary-more { color: var(--dsw-alias-label-tertiary); }
+.dsf-global-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.dsf-global-group {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsf-global-group-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px 10px;
+}
+.dsf-global-group-copy { flex: 1 1 auto; min-width: 0; }
+.dsf-global-group-title {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.dsf-global-group-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.dsf-global-group-meta > span { overflow-wrap: anywhere; }
+.dsf-global-group-sep { color: var(--dsw-alias-label-tertiary); }
+.dsf-global-group-note {
+  margin: 0;
+  padding: 0 14px 10px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.dsf-global-group-note.dsf-global-archived-note { color: var(--dsw-alias-state-warn-label); }
+.dsf-global-matches {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+.dsf-global-matches > li { border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.dsf-global-matches > li:first-child { border-top: 0; }
+.dsf-global-match {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.dsf-global-match:hover:not([aria-disabled="true"]) { background: var(--dsw-alias-interactive-bg-hover); }
+.dsf-global-match[aria-disabled="true"] { cursor: not-allowed; opacity: 0.78; }
+.dsf-global-match-kind {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  margin-top: 1px;
+  padding: 1px 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.dsf-global-match-kind[data-channel="tool"] {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsf-global-snippet {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsf-global-opening {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--dsw-alias-state-business-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dsf-global-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 5px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.dsf-global-badge-archived {
+  border-color: transparent;
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-state-warn-label);
+}
+.dsf-global-state {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsf-global-state-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  min-height: 22px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsf-global-state[data-tone="error"] .dsf-global-state-icon { color: var(--dsw-alias-state-error-primary); }
+.dsf-global-state-body {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.dsf-global-state-title {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.dsf-global-state-copy {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.dsf-global-state-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dsf-global-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-left: 3px solid var(--dsw-alias-state-error-primary);
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.dsf-global-alert-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--dsw-alias-state-error-primary);
+}
+.dsf-global-alert-copy { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.dsf-global-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  padding: 3px 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+}
+.dsf-global-more-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.dsf-global-spinner {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  border: 2px solid var(--dsw-alias-border-l2);
+  border-top-color: var(--dsw-alias-state-business-primary);
+  border-radius: 50%;
+  animation: dsf-global-spin 0.8s linear infinite;
+}
+@keyframes dsf-global-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .dsf-global-spinner { animation: none; }
+  .dsf-global-search-box { transition: none; }
+}
+.dsf-global-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+@media (max-width: 720px) {
+  .dsf-global-view { padding: 16px 12px 32px; }
+  .dsf-global-title { font-size: 19px; }
+  .dsf-global-search-row { flex-wrap: wrap; }
+  .dsf-global-search-box { flex-basis: 100%; }
+  .dsf-global-search-submit { width: 100%; }
+  .dsf-global-field { flex: 1 1 100%; }
+  .dsf-global-select { flex: 1 1 auto; max-width: none; min-width: 0; }
+  .dsf-global-state-actions { flex: 1 1 100%; }
+  .dsf-global-session-row { align-items: flex-start; flex-wrap: wrap; }
+  .dsf-global-session-actions { flex: 1 1 100%; justify-content: flex-end; }
+}
+`.trim()
+  return { GLOBAL_STYLES }
+})()
+const __m16 = (() => {
+  const React = __reactDefault;
+  const { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = __react;
+  const { GlobalSearchIcon, CloseGlyph, ChevronGlyph, NoticeGlyph } = __m13;
+  const { collectSearchableSessions, filterSessionRows } = __m14;
+  const { GLOBAL_STYLES } = __m15;
+/**
+ * Dedicated global-search view.
+ *
+ * The view owns no query state of its own: it subscribes to the plugin-level
+ * search store so switching away to a Session and back preserves the query,
+ * filters, and loaded page. It renders only through the main slot, never
+ * wraps Chat renderers, and delegates opening a result to the Host target
+ * resolver and the Session-scoped jump handler.
+ */
+
+const h = React.createElement
+const SCOPES = ['text', 'tool']
+const GLOBAL_OPEN_RESOLVE_TIMEOUT_MS = 15000
+
+/**
+ * Resolve the visible badge for one search hit.
+ * @param match - search match metadata.
+ * @param t - localized translate seat.
+ * @returns badge label.
+ */
+function matchRoleLabel(match, t) {
+  if (match.role === 'user') return t('role.user')
+  if (match.role === 'assistant') return t('role.assistant')
+  if (match.role === 'tool-call') return t('global.role.toolCall')
+  if (match.role === 'tool-result') return t('global.role.toolResult')
+  return match.channel === 'tool' ? t('channel.tool') : t('global.role.other')
+}
+
+/**
+ * Flatten a snippet into a single readable preview line.
+ * @param value - Host snippet.
+ * @returns display text, or an empty string.
+ */
+function displaySnippet(value) {
+  return typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim() : ''
+}
+
+/**
+ * Resolve a displayed Session title with useful local fallbacks.
+ * @param summary - optional Client Session summary.
+ * @param cwd - optional Host working directory.
+ * @param t - localized translate seat.
+ * @returns visible title.
+ */
+function sessionTitle(summary, cwd, t) {
+  const fromSummary = typeof summary?.title === 'string' ? summary.title.trim() : ''
+  if (fromSummary.length > 0) return fromSummary
+  const fromDisplayTitle = typeof summary?.displayTitle === 'string' ? summary.displayTitle.trim() : ''
+  if (fromDisplayTitle.length > 0) return fromDisplayTitle
+  if (typeof cwd === 'string' && cwd.trim().length > 0) return cwd
+  if (typeof summary?.cwd === 'string' && summary.cwd.trim().length > 0) return summary.cwd
+  return t('global.untitled')
+}
+
+/**
+ * Resolve localized copy for one search-page error.
+ * @param code - machine-readable error code.
+ * @param t - localized translate seat.
+ * @returns title, body, and whether retry is useful.
+ */
+function errorCopy(code, t) {
+  if (code === 'permission-denied' || code === 'unauthenticated') {
+    return {
+      title: t('global.error.permission.title'),
+      body: t('global.error.permission.body'),
+      retry: false,
+    }
+  }
+  if (code === 'search-unavailable' || code === 'unavailable') {
+    return {
+      title: t('global.error.unavailable.title'),
+      body: t('global.error.unavailable.body'),
+      retry: false,
+    }
+  }
+  if (code === 'network') {
+    return {
+      title: t('global.error.network.title'),
+      body: t('global.error.network.body'),
+      retry: true,
+    }
+  }
+  if (code === 'cursor-expired') {
+    return {
+      title: t('global.error.cursor.title'),
+      body: t('global.error.cursor.body'),
+      retry: true,
+    }
+  }
+  if (code === 'invalid-response' || (typeof code === 'string' && code.startsWith('invalid-response:'))) {
+    return {
+      title: t('global.error.response.title'),
+      body: t('global.error.response.body'),
+      retry: true,
+    }
+  }
+  if (code === 'invalid-query'
+    || code === 'query-required'
+    || code === 'query-too-long'
+    || code === 'invalid-filter'
+    || code === 'invalid-cursor'
+    || code === 'bad-request'
+    || code === 'invalid-scope'
+    || code === 'scope-required') {
+    return {
+      title: t('global.error.invalid.title'),
+      body: t('global.error.invalid.body'),
+      retry: true,
+    }
+  }
+  return {
+    title: t('global.error.generic.title'),
+    body: t('global.error.generic.body'),
+    retry: true,
+  }
+}
+
+/**
+ * Resolve localized copy for a failed result opening.
+ * @param code - machine-readable error code.
+ * @param t - localized translate seat.
+ * @returns visible error sentence.
+ */
+function openingErrorCopy(code, t) {
+  if (code === 'session-archived') return t('global.openError.archived')
+  if (code === 'session-unavailable' || code === 'match-unavailable' || code === 'not-found') {
+    return t('global.openError.unavailable')
+  }
+  if (code === 'open-timeout') return t('global.openError.timeout')
+  if (code === 'permission-denied' || code === 'unauthenticated') return t('global.openError.permission')
+  return t('global.openError.generic')
+}
+
+/**
+ * Render one selectable Session in the picker.
+ * @param props - row, filter state, and callbacks.
+ * @returns list item.
+ */
+function SessionPickerRow({ row, included, excluded, t, onInclude, onExclude }) {
+  const title = sessionTitle(row.summary, row.summary.cwd, t)
+  const subtitle = row.workspace?.title?.trim() || row.summary.cwd || row.id
+  return h(
+    'li',
+    { className: 'dsf-global-session-row' },
+    h(
+      'div',
+      { className: 'dsf-global-session-copy' },
+      h(
+        'span',
+        { className: 'dsf-global-session-title-line' },
+        h('span', { className: 'dsf-global-session-title', title }, title),
+        row.archived
+          ? h('span', { className: 'dsf-global-badge dsf-global-badge-archived' }, t('global.archived'))
+          : null,
+      ),
+      h(
+        'span',
+        { className: 'dsf-global-session-sub', title: row.summary.cwd ?? undefined },
+        subtitle,
+      ),
+    ),
+    h(
+      'div',
+      { className: 'dsf-global-session-actions' },
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'dsf-global-session-action',
+          'data-action': 'include',
+          'aria-pressed': included,
+          'aria-label': t('global.sessions.includeFor', { title }),
+          onClick: onInclude,
+        },
+        t('global.sessions.include'),
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'dsf-global-session-action',
+          'data-action': 'exclude',
+          'aria-pressed': excluded,
+          'aria-label': t('global.sessions.excludeFor', { title }),
+          onClick: onExclude,
+        },
+        t('global.sessions.exclude'),
+      ),
+    ),
+  )
+}
+
+/**
+ * Render one active Session-filter chip.
+ * @param props - Session id, title, mode, and removal callback.
+ * @returns chip.
+ */
+function SessionFilterChip({ id, title, mode, t, onRemove }) {
+  const modeLabel = t(mode === 'include' ? 'global.sessions.include' : 'global.sessions.exclude')
+  const removeLabel = t('global.sessions.remove', { title })
+  return h(
+    'span',
+    { className: 'dsf-global-chip', 'data-mode': mode, title },
+    h('span', { className: 'dsf-global-chip-mode' }, modeLabel),
+    h('span', { className: 'dsf-global-chip-title' }, title),
+    h(
+      'button',
+      {
+        type: 'button',
+        className: 'dsf-global-chip-remove',
+        'aria-label': removeLabel,
+        title: removeLabel,
+        onClick: () => { onRemove(id) },
+      },
+      h(CloseGlyph, { size: 12 }),
+    ),
+  )
+}
+
+/**
+ * Global conversation-search view.
+ * @param props - locale translate, search store, opener, and Session/Workspace hooks.
+ * @returns the dedicated main-panel view.
+ */
+function GlobalSearchPanel(props) {
+  const { t, store, openResult, useSessions, useWorkspaces } = props
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+  const sessionState = useSessions(selector => selector)
+  const workspaceState = useWorkspaces(selector => selector)
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [sessionSearch, setSessionSearch] = useState('')
+  const [openingKey, setOpeningKey] = useState(null)
+  const [openingError, setOpeningError] = useState(null)
+  const viewRef = useRef(null)
+  const inputRef = useRef(null)
+  const sessionsButtonRef = useRef(null)
+  const sessionPickerSearchRef = useRef(null)
+  const focusAfterChangeRef = useRef(false)
+  const focusedOnceRef = useRef(false)
+  const mountedRef = useRef(true)
+  const openControllerRef = useRef(null)
+  const openTimeoutRef = useRef(null)
+  const openingKeyRef = useRef(null)
+  const titleId = useId()
+  const searchId = useId()
+  const filtersId = useId()
+  const sessionSearchId = useId()
+  const baseId = useId()
+
+  const filters = snapshot.filters
+  const filtersReady = sessionState.phase === 'ready' && workspaceState.phase === 'ready'
+  const sessionProjection = useMemo(
+    () => collectSearchableSessions(sessionState, workspaceState, filters),
+    [sessionState, workspaceState, filters],
+  )
+  const pickerRows = useMemo(
+    () => filterSessionRows(sessionProjection.rows, sessionSearch),
+    [sessionProjection.rows, sessionSearch],
+  )
+  const includeSet = useMemo(() => new Set(filters.includeSessionIds), [filters.includeSessionIds])
+  const excludeSet = useMemo(() => new Set(filters.excludeSessionIds), [filters.excludeSessionIds])
+  const chipTitle = (id) => {
+    const summary = sessionState.byId[id]
+    return summary === undefined ? t('global.sessions.unknown') : sessionTitle(summary, undefined, t)
+  }
+  const includeChips = filters.includeSessionIds.map(id => ({ id, title: chipTitle(id) }))
+  const excludeChips = filters.excludeSessionIds.map(id => ({ id, title: chipTitle(id) }))
+  const hasActiveFilters = filters.workspaceId !== null
+    || filters.includeArchived
+    || filters.includeSessionIds.length > 0
+    || filters.excludeSessionIds.length > 0
+  const sessionFilterCount = filters.includeSessionIds.length + filters.excludeSessionIds.length
+  const queryEmpty = snapshot.query.trim().length === 0
+  const scopesEmpty = snapshot.scopes.length === 0
+  const busy = snapshot.status === 'loading' || snapshot.status === 'loadingMore'
+  const totalMatches = snapshot.groups.reduce((sum, group) => sum + group.matches.length, 0)
+
+  useLayoutEffect(() => {
+    const view = viewRef.current
+    if (view === null) return
+    if (snapshot.focusPending) {
+      view.scrollTop = 0
+      store.setScrollMemory(0)
+      return
+    }
+    const savedScroll = store.getScrollMemory()
+    if (savedScroll > 0) view.scrollTop = savedScroll
+    const savedKey = store.getFocusMemory()
+    if (savedKey === null) return
+    const target = Array.from(view.querySelectorAll('[data-dsf-global-match]'))
+      .find(element => element.getAttribute('data-dsf-global-match') === savedKey)
+    if (target === undefined) {
+      store.setFocusMemory(null)
+      return
+    }
+    target.focus({ preventScroll: true })
+  }, [store])
+
+  useLayoutEffect(() => {
+    if (!snapshot.focusPending) return
+    const view = viewRef.current
+    if (view !== null) view.scrollTop = 0
+    store.setScrollMemory(0)
+  }, [snapshot.focusPending, store])
+
+  useLayoutEffect(() => {
+    if (snapshot.status !== 'loading'
+      && snapshot.status !== 'idle'
+      && snapshot.status !== 'cancelled'
+      && snapshot.status !== 'error') return
+    const view = viewRef.current
+    if (view !== null) view.scrollTop = 0
+    store.setScrollMemory(0)
+    store.setFocusMemory(null)
+  }, [snapshot.status, store])
+
+  useEffect(() => {
+    if (focusedOnceRef.current) {
+      if (!snapshot.focusPending) return
+      const input = inputRef.current
+      if (input !== null) {
+        input.focus({ preventScroll: true })
+        input.select()
+      }
+      store.consumeFocus()
+      return
+    }
+    focusedOnceRef.current = true
+    const shouldFocus = snapshot.focusPending
+      || (snapshot.query.trim().length === 0 && snapshot.status === 'idle')
+    if (!shouldFocus) return
+    const input = inputRef.current
+    if (input !== null) {
+      input.focus({ preventScroll: true })
+      if (snapshot.focusPending) input.select()
+    }
+    if (snapshot.focusPending) store.consumeFocus()
+  }, [snapshot.focusPending, store])
+
+  useEffect(() => {
+    if (snapshot.status === 'loading'
+      || snapshot.status === 'idle'
+      || snapshot.status === 'cancelled'
+      || snapshot.status === 'error') {
+      openControllerRef.current?.abort()
+      setOpeningError(null)
+    }
+  }, [snapshot.status])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      openControllerRef.current?.abort()
+      if (openTimeoutRef.current !== null) {
+        window.clearTimeout(openTimeoutRef.current)
+        openTimeoutRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!filtersOpen) return
+    const input = sessionPickerSearchRef.current
+    if (input !== null) input.focus({ preventScroll: true })
+  }, [filtersOpen])
+
+  // A control that disappears after an action can drop focus to the document.
+  // Move focus to the persistent query input only when it was actually lost.
+  useEffect(() => {
+    if (!focusAfterChangeRef.current) return
+    focusAfterChangeRef.current = false
+    const active = document.activeElement
+    if (active === null || active === document.body) {
+      inputRef.current?.focus({ preventScroll: true })
+    }
+  })
+
+  const focusInput = () => {
+    inputRef.current?.focus({ preventScroll: true })
+  }
+  const clearSearch = () => {
+    setOpeningError(null)
+    store.setQuery('')
+    focusInput()
+  }
+  const submitSearch = (event) => {
+    event.preventDefault()
+    focusAfterChangeRef.current = true
+    setOpeningError(null)
+    void store.runNow()
+  }
+  const toggleScope = (scope) => {
+    setOpeningError(null)
+    void store.toggleScope(scope)
+  }
+  const handleWorkspaceChange = (event) => {
+    const workspaceId = event.target.value === '' ? null : event.target.value
+    const nextFilters = { ...filters, workspaceId }
+    const eligibleIds = filtersReady
+      ? collectSearchableSessions(sessionState, workspaceState, nextFilters).ids
+      : null
+    setOpeningError(null)
+    void store.setWorkspace(workspaceId, eligibleIds)
+  }
+  const handleArchivedChange = (event) => {
+    const includeArchived = event.target.checked
+    const nextFilters = { ...filters, includeArchived }
+    const eligibleIds = filtersReady
+      ? collectSearchableSessions(sessionState, workspaceState, nextFilters).ids
+      : null
+    setOpeningError(null)
+    void store.setIncludeArchived(includeArchived, eligibleIds)
+  }
+  const handleSessionSearchChange = (event) => {
+    setSessionSearch(event.target.value)
+  }
+  const clearFilters = () => {
+    focusAfterChangeRef.current = true
+    setOpeningError(null)
+    void store.clearFilters()
+  }
+  const clearSessionFilters = () => {
+    focusAfterChangeRef.current = true
+    setOpeningError(null)
+    void store.clearSessionFilters()
+  }
+
+  const openMatch = async (group, match) => {
+    if (group.archived || openingKeyRef.current !== null) return
+    if (typeof openResult !== 'function') {
+      setOpeningError('open-failed')
+      return
+    }
+    const resultSnapshot = store.getSnapshot()
+    if (resultSnapshot.status === 'loadingMore') store.cancel()
+    const key = `${group.sessionId}:${match.seq}:${match.type}`
+    store.setFocusMemory(key)
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, GLOBAL_OPEN_RESOLVE_TIMEOUT_MS)
+    openControllerRef.current = controller
+    openTimeoutRef.current = timer
+    openingKeyRef.current = key
+    setOpeningKey(key)
+    setOpeningError(null)
+    try {
+      await openResult({
+        sessionId: group.sessionId,
+        seq: match.seq,
+        query: resultSnapshot.resultQuery,
+        scopes: resultSnapshot.resultScopes,
+        signal: controller.signal,
+      })
+    } catch (error) {
+      if (!mountedRef.current || openControllerRef.current !== controller) return
+      if (controller.signal.aborted) {
+        if (timedOut) setOpeningError('open-timeout')
+        return
+      }
+      setOpeningError(typeof error?.code === 'string' ? error.code : 'open-failed')
+    } finally {
+      if (openTimeoutRef.current === timer) {
+        window.clearTimeout(timer)
+        openTimeoutRef.current = null
+      }
+      if (openControllerRef.current === controller) openControllerRef.current = null
+      if (openingKeyRef.current === key) openingKeyRef.current = null
+      if (mountedRef.current) {
+        setOpeningKey(current => current === key ? null : current)
+      }
+    }
+  }
+
+  const stateBlock = ({ icon, tone, title, copy, role = 'status', actions = null }) => h(
+    'div',
+    { className: 'dsf-global-state', 'data-tone': tone },
+    h('span', { className: 'dsf-global-state-icon' }, icon),
+    h(
+      'div',
+      {
+        className: 'dsf-global-state-body',
+        role,
+        'aria-live': role === 'status' ? 'polite' : undefined,
+        'aria-atomic': role === 'status' ? 'true' : undefined,
+      },
+      h('h2', { className: 'dsf-global-state-title' }, title),
+      copy === null || copy === undefined ? null : h('p', { className: 'dsf-global-state-copy' }, copy),
+    ),
+    actions === null
+      ? null
+      : h('div', { className: 'dsf-global-state-actions' }, actions),
+  )
+
+  const cancelButton = () => h(
+    'button',
+    {
+      type: 'button',
+      className: 'dsf-global-button',
+      onClick: () => {
+        focusAfterChangeRef.current = true
+        store.cancel()
+      },
+    },
+    t('global.cancel'),
+  )
+
+  const renderFooter = () => {
+    if (snapshot.status === 'loadingMore') {
+      return h(
+        'div',
+        { className: 'dsf-global-more' },
+        h(
+          'span',
+          { className: 'dsf-global-more-status', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+          h('span', { className: 'dsf-global-spinner', 'aria-hidden': true }),
+          h('span', null, t('global.loadingMore')),
+        ),
+        cancelButton(),
+      )
+    }
+    if (snapshot.errorPhase === 'loadMore' && snapshot.error !== null) {
+      const copy = errorCopy(snapshot.error.code, t)
+      return h(
+        'div',
+        { className: 'dsf-global-alert' },
+        h('span', { className: 'dsf-global-alert-icon', 'aria-hidden': true }, h(NoticeGlyph, { size: 16 })),
+        h('span', { className: 'dsf-global-alert-copy', role: 'alert' }, `${copy.title}: ${copy.body}`),
+        copy.retry && snapshot.nextCursor !== null
+          ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsf-global-button',
+              onClick: () => {
+                focusAfterChangeRef.current = true
+                void store.retryLoadMore()
+              },
+            },
+            t('global.retry'),
+          )
+          : null,
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsf-global-icon-button',
+            'aria-label': t('global.dismiss'),
+            title: t('global.dismiss'),
+            onClick: () => {
+              focusAfterChangeRef.current = true
+              store.dismissError()
+            },
+          },
+          h(CloseGlyph, { size: 14 }),
+        ),
+      )
+    }
+    if (snapshot.nextCursor !== null) {
+      return h(
+        'div',
+        { className: 'dsf-global-more' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsf-global-button',
+            onClick: () => {
+              focusAfterChangeRef.current = true
+              void store.loadMore()
+            },
+          },
+          t('global.loadMore'),
+        ),
+      )
+    }
+    return null
+  }
+
+  const renderGroups = () => {
+    if (snapshot.groups.length === 0) return null
+    return h(
+      React.Fragment,
+      null,
+      h(
+        'div',
+        { className: 'dsf-global-summary', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+        h(
+          'span',
+          null,
+          t('global.summary', {
+            sessions: String(snapshot.groups.length),
+            matches: String(totalMatches),
+          }),
+        ),
+        snapshot.nextCursor === null
+          ? null
+          : h('span', { className: 'dsf-global-summary-more' }, t('global.summaryMore')),
+      ),
+      h(
+        'div',
+        { className: 'dsf-global-groups' },
+        snapshot.groups.map((group, groupIndex) => {
+          const summary = sessionState.byId[group.sessionId]
+          const clientTitle = typeof summary?.title === 'string' ? summary.title.trim() : ''
+          const clientDisplayTitle = typeof summary?.displayTitle === 'string'
+            ? summary.displayTitle.trim()
+            : ''
+          const hostTitle = typeof group.title === 'string' ? group.title.trim() : ''
+          const groupTitle = clientTitle
+            || hostTitle
+            || clientDisplayTitle
+            || group.cwd
+            || (typeof summary?.cwd === 'string' ? summary.cwd : '')
+            || t('global.untitled')
+          const groupNoteId = `${baseId}-archived-${groupIndex}`
+          const groupHeadingId = `${baseId}-group-${groupIndex}`
+          const groupMeta = group.workspaceTitle?.trim()
+            || group.cwd
+            || group.workspaceId
+            || group.sessionId
+          const countLabel = `${group.matchCount}${group.hasMoreMatches ? '+' : ''}`
+          return h(
+            'section',
+            {
+              key: group.sessionId,
+              className: 'dsf-global-group',
+              'aria-labelledby': groupHeadingId,
+            },
+            h(
+              'header',
+              { className: 'dsf-global-group-head' },
+              h(
+                'div',
+                { className: 'dsf-global-group-copy' },
+                h('h2', { id: groupHeadingId, className: 'dsf-global-group-title' }, groupTitle),
+                h(
+                  'div',
+                  { className: 'dsf-global-group-meta' },
+                  h('span', { title: group.cwd ?? undefined }, groupMeta),
+                  h('span', { className: 'dsf-global-group-sep', 'aria-hidden': true }, '·'),
+                  h('span', null, t('global.matchCount', { count: countLabel })),
+                ),
+              ),
+              group.archived
+                ? h('span', { className: 'dsf-global-badge dsf-global-badge-archived' }, t('global.archived'))
+                : null,
+            ),
+            group.archived
+              ? h('p', { id: groupNoteId, className: 'dsf-global-group-note dsf-global-archived-note' }, t('global.archivedNote'))
+              : null,
+            group.hasMoreMatches
+              ? h(
+                'p',
+                { className: 'dsf-global-group-note' },
+                t('global.matchesCapped', { count: String(group.matchCount) }),
+              )
+              : null,
+            h(
+              'ul',
+              {
+                className: 'dsf-global-matches',
+                'aria-label': t('global.matchesLabel', { title: groupTitle }),
+              },
+              group.matches.map((match) => {
+                const matchKey = `${group.sessionId}:${match.seq}:${match.type}`
+                const busyRow = openingKey === matchKey
+                const disabled = group.archived || openingKey !== null
+                const snippet = displaySnippet(match.snippet)
+                return h(
+                  'li',
+                  { key: `${match.seq}:${match.type}` },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsf-global-match',
+                      'data-dsf-global-match': matchKey,
+                      'aria-disabled': disabled ? 'true' : undefined,
+                      'aria-busy': busyRow ? 'true' : undefined,
+                      'aria-describedby': group.archived ? groupNoteId : undefined,
+                      onClick: () => { void openMatch(group, match) },
+                    },
+                    h(
+                      'span',
+                      {
+                        className: 'dsf-global-match-kind',
+                        'data-channel': match.channel,
+                        'data-role': match.role,
+                      },
+                      matchRoleLabel(match, t),
+                    ),
+                    h(
+                      'span',
+                      { className: 'dsf-global-snippet' },
+                      snippet.length > 0 ? snippet : t('global.snippetUnavailable'),
+                    ),
+                    busyRow ? h('span', { className: 'dsf-global-opening' }, t('global.opening')) : null,
+                  ),
+                )
+              }),
+            ),
+          )
+        }),
+      ),
+    )
+  }
+
+  let results = null
+  if (queryEmpty) {
+    results = stateBlock({
+      icon: h(GlobalSearchIcon, { size: 28 }),
+      title: t('global.initial.title'),
+      copy: t('global.initial.copy'),
+      role: 'status',
+    })
+  } else if (scopesEmpty) {
+    results = stateBlock({
+      icon: h(NoticeGlyph, { size: 20 }),
+      title: t('global.scopeRequired'),
+      copy: null,
+      role: 'status',
+    })
+  } else if (snapshot.status === 'loading') {
+    results = stateBlock({
+      icon: h('span', { className: 'dsf-global-spinner', 'aria-hidden': true }),
+      title: t('global.loading.title'),
+      copy: t('global.loading.copy'),
+      role: 'status',
+      actions: cancelButton(),
+    })
+  } else if (snapshot.status === 'cancelled') {
+    results = stateBlock({
+      icon: h(GlobalSearchIcon, { size: 28 }),
+      title: t('global.cancelled.title'),
+      copy: t('global.cancelled.copy'),
+      role: 'status',
+      actions: h(
+        'button',
+        {
+          type: 'button',
+          className: 'dsf-global-button',
+          onClick: () => {
+            focusAfterChangeRef.current = true
+            void store.retrySearch()
+          },
+        },
+        t('global.searchAgain'),
+      ),
+    })
+  } else if (snapshot.status === 'error') {
+    const copy = errorCopy(snapshot.error?.code, t)
+    results = stateBlock({
+      icon: h(NoticeGlyph, { size: 20 }),
+      tone: 'error',
+      title: copy.title,
+      copy: copy.body,
+      role: 'alert',
+      actions: copy.retry
+        ? h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsf-global-button',
+            onClick: () => {
+              focusAfterChangeRef.current = true
+              void store.retrySearch()
+            },
+          },
+          t('global.retry'),
+        )
+        : null,
+    })
+  } else if (snapshot.status === 'ready' || snapshot.status === 'loadingMore') {
+    if (snapshot.groups.length === 0) {
+      if (snapshot.status === 'loadingMore') {
+        results = stateBlock({
+          icon: h('span', { className: 'dsf-global-spinner', 'aria-hidden': true }),
+          title: t('global.loadingMore'),
+          copy: null,
+          role: 'status',
+          actions: cancelButton(),
+        })
+      } else if (snapshot.errorPhase === 'loadMore' && snapshot.error !== null) {
+        const copy = errorCopy(snapshot.error.code, t)
+        const actions = []
+        if (copy.retry && snapshot.nextCursor !== null) {
+          actions.push(h(
+            'button',
+            {
+              key: 'retry',
+              type: 'button',
+              className: 'dsf-global-button',
+              onClick: () => {
+                focusAfterChangeRef.current = true
+                void store.retryLoadMore()
+              },
+            },
+            t('global.retry'),
+          ))
+        }
+        actions.push(h(
+          'button',
+          {
+            key: 'dismiss',
+            type: 'button',
+            className: 'dsf-global-button',
+            onClick: () => {
+              focusAfterChangeRef.current = true
+              store.dismissError()
+            },
+          },
+          t('global.dismiss'),
+        ))
+        results = stateBlock({
+          icon: h(NoticeGlyph, { size: 20 }),
+          tone: 'error',
+          title: copy.title,
+          copy: copy.body,
+          role: 'alert',
+          actions,
+        })
+      } else if (snapshot.nextCursor !== null) {
+        results = stateBlock({
+          icon: h(GlobalSearchIcon, { size: 24 }),
+          title: t('global.empty.partial.title'),
+          copy: t('global.empty.partial.copy'),
+          role: 'status',
+          actions: h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsf-global-button',
+              onClick: () => {
+                focusAfterChangeRef.current = true
+                void store.loadMore()
+              },
+            },
+            t('global.loadMore'),
+          ),
+        })
+      } else {
+        results = stateBlock({
+          icon: h(GlobalSearchIcon, { size: 24 }),
+          title: t('global.empty.title'),
+          copy: t('global.empty.copy'),
+          role: 'status',
+          actions: hasActiveFilters
+            ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsf-global-button',
+                onClick: clearFilters,
+              },
+              t('global.filters.clear'),
+            )
+            : null,
+        })
+      }
+    } else {
+      results = h(
+        React.Fragment,
+        null,
+        renderGroups(),
+        renderFooter(),
+      )
+    }
+  } else {
+    results = stateBlock({
+      icon: h(GlobalSearchIcon, { size: 28 }),
+      title: t('global.initial.title'),
+      copy: t('global.initial.copy'),
+      role: 'status',
+    })
+  }
+
+  const openingText = openingError === null ? null : openingErrorCopy(openingError, t)
+  const pickerEmpty = sessionProjection.rows.length === 0
+    ? t('global.sessions.empty')
+    : pickerRows.length === 0
+      ? t('global.sessions.noMatches')
+      : null
+
+  const filterPicker = filtersOpen
+    ? h(
+      'div',
+      {
+        id: filtersId,
+        className: 'dsf-global-session-picker',
+        role: 'group',
+        'aria-label': t('global.sessions.pickerLabel'),
+        onKeyDown: (event) => {
+          if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229 || event.defaultPrevented) return
+          event.preventDefault()
+          event.stopPropagation()
+          setFiltersOpen(false)
+          sessionsButtonRef.current?.focus({ preventScroll: true })
+        },
+      },
+      h(
+        'div',
+        { className: 'dsf-global-session-picker-head' },
+        h(
+          'label',
+          { className: 'dsf-global-sr-only', htmlFor: sessionSearchId },
+          t('global.sessions.find'),
+        ),
+        h(
+          'div',
+          { className: 'dsf-global-session-search' },
+          h(GlobalSearchIcon, { size: 14 }),
+          h('input', {
+            ref: sessionPickerSearchRef,
+            id: sessionSearchId,
+            className: 'dsf-global-session-search-input',
+            type: 'text',
+            value: sessionSearch,
+            placeholder: t('global.sessions.find'),
+            autoComplete: 'off',
+            spellCheck: false,
+            onChange: handleSessionSearchChange,
+          }),
+        ),
+        sessionFilterCount > 0
+          ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsf-global-text-button',
+              onClick: clearSessionFilters,
+            },
+            t('global.filters.clearSessions'),
+          )
+          : null,
+      ),
+      h('p', { className: 'dsf-global-picker-help' }, t('global.sessions.help')),
+      pickerEmpty !== null
+        ? h('div', { className: 'dsf-global-picker-empty' }, pickerEmpty)
+        : h(
+          'ul',
+          { className: 'dsf-global-session-list', 'aria-label': t('global.sessions.pickerLabel') },
+          pickerRows.map(row => h(SessionPickerRow, {
+            key: row.id,
+            row,
+            included: includeSet.has(row.id),
+            excluded: excludeSet.has(row.id),
+            t,
+            onInclude: () => {
+              setOpeningError(null)
+              void store.toggleIncludeSession(row.id)
+            },
+            onExclude: () => {
+              setOpeningError(null)
+              void store.toggleExcludeSession(row.id)
+            },
+          })),
+        ),
+    )
+    : null
+
+  return h(
+    React.Fragment,
+    null,
+    h('style', null, GLOBAL_STYLES),
+    h(
+      'section',
+      {
+        ref: viewRef,
+        className: 'dsf-global-view',
+        'aria-labelledby': titleId,
+        onScroll: (event) => { store.setScrollMemory(event.currentTarget.scrollTop) },
+      },
+      h(
+        'div',
+        { className: 'dsf-global-shell' },
+        h(
+          'header',
+          { className: 'dsf-global-header' },
+          h('h1', { id: titleId, className: 'dsf-global-title' }, t('global.title')),
+          h('p', { className: 'dsf-global-description' }, t('global.description')),
+        ),
+        h(
+          'form',
+          { className: 'dsf-global-search', role: 'search', onSubmit: submitSearch },
+          h(
+            'div',
+            { className: 'dsf-global-search-row' },
+            h(
+              'div',
+              { className: 'dsf-global-search-box' },
+              h('span', { className: 'dsf-global-search-icon' }, h(GlobalSearchIcon, { size: 18 })),
+              h('input', {
+                ref: inputRef,
+                id: searchId,
+                className: 'dsf-global-input',
+                type: 'text',
+                value: snapshot.query,
+                maxLength: 500,
+                placeholder: t('global.search.placeholder'),
+                'aria-label': t('global.search.label'),
+                autoComplete: 'off',
+                autoCorrect: 'off',
+                autoCapitalize: 'none',
+                spellCheck: false,
+                onChange: (event) => {
+                  setOpeningError(null)
+                  store.setQuery(event.target.value)
+                },
+              }),
+              snapshot.query.length > 0
+                ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsf-global-icon-button',
+                    'aria-label': t('global.search.clear'),
+                    title: t('global.search.clear'),
+                    onClick: clearSearch,
+                  },
+                  h(CloseGlyph, { size: 14 }),
+                )
+                : null,
+            ),
+            h(
+              'button',
+              {
+                type: 'submit',
+                className: 'dsf-global-search-submit',
+                disabled: queryEmpty || scopesEmpty,
+              },
+              t('global.search.submit'),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dsf-global-search-meta' },
+            h(
+              'div',
+              {
+                className: 'dsf-global-scopes',
+                role: 'group',
+                'aria-label': t('global.scopes.label'),
+              },
+              SCOPES.map(scope => h(
+                'button',
+                {
+                  key: scope,
+                  type: 'button',
+                  className: 'dsf-global-scope',
+                  'aria-pressed': snapshot.scopes.includes(scope),
+                  title: t(`scope.channel.${scope}`),
+                  onClick: () => { toggleScope(scope) },
+                },
+                h('span', { className: 'dsf-global-scope-dot', 'aria-hidden': true }),
+                t(`channel.${scope}`),
+              )),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          {
+            className: 'dsf-global-filters',
+            role: 'group',
+            'aria-label': t('global.filters.label'),
+          },
+          h(
+            'div',
+            { className: 'dsf-global-filter-row' },
+            h(
+              'label',
+              { className: 'dsf-global-field' },
+              h('span', { className: 'dsf-global-field-label' }, t('global.filters.workspace')),
+              h(
+                'select',
+                {
+                  className: 'dsf-global-select',
+                  value: filters.workspaceId ?? '',
+                  onChange: handleWorkspaceChange,
+                },
+                h('option', { value: '' }, t('global.filters.allWorkspaces')),
+                sessionProjection.workspaceItems.map(workspace => h(
+                  'option',
+                  { key: workspace.workspaceId, value: workspace.workspaceId },
+                  workspace.title || workspace.path || workspace.workspaceId,
+                )),
+              ),
+            ),
+            h(
+              'label',
+              { className: 'dsf-global-check' },
+              h('input', {
+                type: 'checkbox',
+                className: 'dsf-global-check-input',
+                checked: filters.includeArchived,
+                onChange: handleArchivedChange,
+              }),
+              t('global.filters.includeArchived'),
+            ),
+            h(
+              'button',
+              {
+                ref: sessionsButtonRef,
+                type: 'button',
+                className: 'dsf-global-filter-button',
+                'aria-expanded': filtersOpen,
+                'aria-controls': filtersOpen ? filtersId : undefined,
+                onClick: () => { setFiltersOpen(open => !open) },
+              },
+              t('global.filters.sessions'),
+              sessionFilterCount > 0
+                ? h('span', { className: 'dsf-global-count' }, String(sessionFilterCount))
+                : null,
+              h(ChevronGlyph, { direction: filtersOpen ? 'up' : 'down', size: 14 }),
+            ),
+            hasActiveFilters
+              ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsf-global-text-button',
+                  onClick: clearFilters,
+                },
+                t('global.filters.clear'),
+              )
+              : null,
+          ),
+          includeChips.length > 0 || excludeChips.length > 0
+            ? h(
+              'div',
+              { className: 'dsf-global-chips', role: 'group', 'aria-label': t('global.filters.sessions') },
+              includeChips.map(chip => h(SessionFilterChip, {
+                key: `include:${chip.id}`,
+                id: chip.id,
+                title: chip.title,
+                mode: 'include',
+                t,
+                onRemove: (id) => {
+                  focusAfterChangeRef.current = true
+                  setOpeningError(null)
+                  void store.removeSessionFilter(id)
+                },
+              })),
+              excludeChips.map(chip => h(SessionFilterChip, {
+                key: `exclude:${chip.id}`,
+                id: chip.id,
+                title: chip.title,
+                mode: 'exclude',
+                t,
+                onRemove: (id) => {
+                  focusAfterChangeRef.current = true
+                  setOpeningError(null)
+                  void store.removeSessionFilter(id)
+                },
+              })),
+            )
+            : null,
+          filterPicker,
+        ),
+        h(
+          'div',
+          {
+            className: 'dsf-global-results',
+            'aria-busy': busy ? 'true' : undefined,
+          },
+          openingText !== null
+            ? h(
+              'div',
+              { className: 'dsf-global-alert' },
+              h('span', { className: 'dsf-global-alert-icon', 'aria-hidden': true }, h(NoticeGlyph, { size: 16 })),
+              h('span', { className: 'dsf-global-alert-copy', role: 'alert' }, openingText),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsf-global-icon-button',
+                  'aria-label': t('global.dismiss'),
+                  title: t('global.dismiss'),
+                  onClick: () => {
+                    focusAfterChangeRef.current = true
+                    setOpeningError(null)
+                  },
+                },
+                h(CloseGlyph, { size: 14 }),
+              ),
+            )
+            : null,
+          results,
+        ),
+      ),
+    ),
+  )
+}
+  return { GlobalSearchPanel }
+})()
+const __m17 = (() => {
 
 /**
  * Per-Session external store for one find-bar instance.
@@ -3004,7 +6569,73 @@ function createHostStore(sessionId, takeOrder) {
 }
   return { createHostStore }
 })()
-const __m10 = (() => {
+const __m18 = (() => {
+
+/**
+ * One pending "open this Host match" request shared by the global view and
+ * the target Session's mounted header helper.
+ *
+ * The global view queues a target and then asks the workspace to open the
+ * Session. The target Session's find-bar mount consumes the request after it
+ * has loaded history and revealed the matching Chat node. A newer target
+ * replaces an older pending one; the old target's effect is cancelled by the
+ * normal React cleanup.
+ */
+
+/**
+ * Create the pending-jump store.
+ * @returns external store with enqueue, completion, and clear methods.
+ */
+function createJumpStore() {
+  let snapshot = { request: null }
+  let nextId = 0
+  const listeners = new Set()
+
+  const update = (request) => {
+    snapshot = { request }
+    for (const listener of [...listeners]) listener()
+  }
+
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    /**
+     * Replace the pending request with one new search result.
+     * @param value - Session id, resolved Host target, query, and content scopes.
+     * @returns the request's monotonic id.
+     */
+    enqueue(value) {
+      const id = ++nextId
+      const request = {
+        id,
+        sessionId: value.sessionId,
+        target: value.target,
+        query: typeof value.query === 'string' ? value.query : '',
+        scopes: Array.isArray(value.scopes) ? value.scopes.slice() : [],
+      }
+      update(request)
+      return id
+    },
+    /**
+     * Clear the pending request only if it is still the one identified.
+     * @param id - request id being completed.
+     * @returns nothing.
+     */
+    complete(id) {
+      if (snapshot.request?.id === id) update(null)
+    },
+    /** Drop any pending request. */
+    clear() {
+      if (snapshot.request !== null) update(null)
+    },
+  }
+}
+  return { createJumpStore }
+})()
+const __m19 = (() => {
 
 /** Client-side runtime copy for the find bar, trigger, and shortcut row. */
 
@@ -3047,6 +6678,7 @@ const en = {
   'results.invalidRegex': 'Invalid regular expression. Fix the pattern to see results.',
   'jump.unavailable': "This match isn't visible in the current view. Switch to Chat or expand its folded content.",
   'jump.revealing': 'Revealing folded content…',
+  'jump.landed': 'Matched message opened in the conversation.',
   'scope.current': 'Current conversation',
   'scope.button': 'Scope',
   'scope.menuLabel': 'Search scope',
@@ -3071,6 +6703,82 @@ const en = {
   'history.retryTitle': 'Request the older history page again.',
   'hint.keys': 'Enter/↓ next · Shift+Enter/↑ previous · Esc close',
   'shortcut.find': 'Find in conversation',
+  'shortcut.global': 'Search all conversations',
+  'global.nav': 'Search conversations',
+  'global.title': 'Search all conversations',
+  'global.description': 'Search indexed message content and tool calls across conversations. Searches run on the Harness Host; no third-party requests.',
+  'global.search.label': 'Search all conversations',
+  'global.search.placeholder': 'Search words or a phrase',
+  'global.search.submit': 'Search',
+  'global.search.clear': 'Clear search',
+  'global.scopes.label': 'Search in',
+  'global.filters.label': 'Conversation filters',
+  'global.filters.workspace': 'Workspace',
+  'global.filters.allWorkspaces': 'All workspaces',
+  'global.filters.includeArchived': 'Include archived',
+  'global.filters.sessions': 'Sessions',
+  'global.filters.clear': 'Clear filters',
+  'global.filters.clearSessions': 'Clear session filters',
+  'global.sessions.pickerLabel': 'Filter by session',
+  'global.sessions.help': 'Included sessions are kept; excluded sessions are removed. Multiple selections combine.',
+  'global.sessions.find': 'Find sessions',
+  'global.sessions.noMatches': 'No sessions match this filter.',
+  'global.sessions.empty': 'No searchable sessions.',
+  'global.sessions.include': 'Include',
+  'global.sessions.exclude': 'Exclude',
+  'global.sessions.includeFor': 'Include {title}',
+  'global.sessions.excludeFor': 'Exclude {title}',
+  'global.sessions.remove': 'Remove session filter for {title}',
+  'global.sessions.unknown': 'Unknown session',
+  'global.untitled': 'Untitled conversation',
+  'global.archived': 'Archived',
+  'global.archivedNote': "Archived conversations cannot be opened here. Unarchive this conversation in the sidebar to open its matches.",
+  'global.matchCount': '{count} matches',
+  'global.matchesLabel': 'Matches in {title}',
+  'global.matchesCapped': 'Showing the first {count} matches in this conversation.',
+  'global.summary': '{sessions} conversations · {matches} matches',
+  'global.summaryMore': 'More results available',
+  'global.loading.title': 'Searching conversations…',
+  'global.loading.copy': 'Searching indexed messages and tool calls. You can cancel at any time.',
+  'global.loadingMore': 'Loading more…',
+  'global.cancel': 'Cancel',
+  'global.retry': 'Retry',
+  'global.searchAgain': 'Search again',
+  'global.dismiss': 'Dismiss',
+  'global.opening': 'Opening…',
+  'global.initial.title': 'Start searching',
+  'global.initial.copy': 'Enter a phrase above, then narrow the results with the content, workspace, archived, and session filters.',
+  'global.scopeRequired': 'Select at least one search scope.',
+  'global.cancelled.title': 'Search cancelled',
+  'global.cancelled.copy': 'No results were loaded. Start again when you are ready.',
+  'global.empty.title': 'No matches',
+  'global.empty.copy': 'Try a different phrase or adjust the filters.',
+  'global.empty.partial.title': 'No matches on this page',
+  'global.empty.partial.copy': 'More results may be available. Load more to continue.',
+  'global.loadMore': 'Load more',
+  'global.snippetUnavailable': 'No preview available.',
+  'global.role.toolCall': 'Tool call',
+  'global.role.toolResult': 'Tool result',
+  'global.role.other': 'Result',
+  'global.error.permission.title': 'Global search is not available',
+  'global.error.permission.body': 'Only the Harness owner can search across conversations.',
+  'global.error.unavailable.title': 'Global search is unavailable',
+  'global.error.unavailable.body': 'This Harness deployment does not expose session search.',
+  'global.error.network.title': "Couldn't reach global search",
+  'global.error.network.body': 'Check that the app is still running, then try again.',
+  'global.error.cursor.title': 'Results changed while loading',
+  'global.error.cursor.body': 'Start the search again to see the current matches.',
+  'global.error.invalid.title': "Search request wasn't accepted",
+  'global.error.invalid.body': 'Check the search text and filters, then try again.',
+  'global.error.response.title': "Search response wasn't understood",
+  'global.error.response.body': 'The search service returned an unexpected response. Try again.',
+  'global.error.generic.title': 'Search failed',
+  'global.error.generic.body': 'Try again. If the problem continues, check the Harness logs.',
+  'global.openError.archived': "Archived conversations can't be opened here.",
+  'global.openError.unavailable': 'That conversation or message is no longer available.',
+  'global.openError.permission': "You don't have permission to open that conversation.",
+  'global.openError.timeout': 'Opening that result took too long. Try again.',
+  'global.openError.generic': "Couldn't open that result. Try again.",
 }
 
 const zh = {
@@ -3112,6 +6820,7 @@ const zh = {
   'results.invalidRegex': '正则表达式无效，请修正后查看结果。',
   'jump.unavailable': '当前视图无法显示这条匹配。请切换到 Chat，或展开它所在的折叠内容。',
   'jump.revealing': '正在展开折叠内容…',
+  'jump.landed': '已打开会话中的匹配消息。',
   'scope.current': '当前会话',
   'scope.button': '范围',
   'scope.menuLabel': '搜索范围',
@@ -3136,13 +6845,94 @@ const zh = {
   'history.retryTitle': '再次请求更早的历史页。',
   'hint.keys': 'Enter/↓ 下一个 · Shift+Enter/↑ 上一个 · Esc 关闭',
   'shortcut.find': '在会话中查找',
+  'shortcut.global': '搜索全部会话',
+  'global.nav': '搜索全部会话',
+  'global.title': '搜索全部会话',
+  'global.description': '跨会话搜索已建立索引的消息内容和工具调用。搜索在 Harness 宿主机上运行，不向第三方发起请求。',
+  'global.search.label': '搜索全部会话',
+  'global.search.placeholder': '搜索词语或短语',
+  'global.search.submit': '搜索',
+  'global.search.clear': '清空搜索',
+  'global.scopes.label': '搜索范围',
+  'global.filters.label': '会话筛选',
+  'global.filters.workspace': '工作区',
+  'global.filters.allWorkspaces': '全部工作区',
+  'global.filters.includeArchived': '包含已归档',
+  'global.filters.sessions': '会话',
+  'global.filters.clear': '清除筛选',
+  'global.filters.clearSessions': '清除会话筛选',
+  'global.sessions.pickerLabel': '按会话筛选',
+  'global.sessions.help': '“包含”会保留所选会话（可多选），“排除”会移除所选会话。',
+  'global.sessions.find': '查找会话',
+  'global.sessions.noMatches': '没有符合筛选条件的会话。',
+  'global.sessions.empty': '没有可搜索的会话。',
+  'global.sessions.include': '包含',
+  'global.sessions.exclude': '排除',
+  'global.sessions.includeFor': '包含 {title}',
+  'global.sessions.excludeFor': '排除 {title}',
+  'global.sessions.remove': '移除会话筛选：{title}',
+  'global.sessions.unknown': '未知会话',
+  'global.untitled': '未命名会话',
+  'global.archived': '已归档',
+  'global.archivedNote': '已归档的会话无法在此打开。请在侧栏取消归档后再打开匹配消息。',
+  'global.matchCount': '{count} 个匹配',
+  'global.matchesLabel': '{title} 中的匹配',
+  'global.matchesCapped': '仅显示该会话的前 {count} 个匹配。',
+  'global.summary': '{sessions} 个会话 · {matches} 个匹配',
+  'global.summaryMore': '还有更多结果',
+  'global.loading.title': '正在搜索全部会话…',
+  'global.loading.copy': '正在检索已建立索引的消息和工具调用，可随时取消。',
+  'global.loadingMore': '正在加载更多…',
+  'global.cancel': '取消',
+  'global.retry': '重试',
+  'global.searchAgain': '重新搜索',
+  'global.dismiss': '关闭',
+  'global.opening': '正在打开…',
+  'global.initial.title': '开始搜索',
+  'global.initial.copy': '在上方输入关键词，并使用内容范围、工作区、归档和会话筛选缩小结果。',
+  'global.scopeRequired': '请至少选择一个搜索范围。',
+  'global.cancelled.title': '已取消搜索',
+  'global.cancelled.copy': '未加载结果，准备好后可重新搜索。',
+  'global.empty.title': '没有匹配',
+  'global.empty.copy': '请尝试其他关键词或调整筛选条件。',
+  'global.empty.partial.title': '这一页没有匹配',
+  'global.empty.partial.copy': '可能还有更多结果，继续加载以查看。',
+  'global.loadMore': '加载更多',
+  'global.snippetUnavailable': '暂无预览。',
+  'global.role.toolCall': '工具调用',
+  'global.role.toolResult': '工具结果',
+  'global.role.other': '结果',
+  'global.error.permission.title': '无法使用全局搜索',
+  'global.error.permission.body': '只有 Harness 所有者可以跨会话搜索。',
+  'global.error.unavailable.title': '全局搜索不可用',
+  'global.error.unavailable.body': '当前 Harness 部署未提供会话搜索服务。',
+  'global.error.network.title': '无法连接全局搜索',
+  'global.error.network.body': '请确认应用仍在运行，然后重试。',
+  'global.error.cursor.title': '加载期间结果已变化',
+  'global.error.cursor.body': '请重新搜索以查看最新匹配。',
+  'global.error.invalid.title': '搜索请求未被接受',
+  'global.error.invalid.body': '请检查搜索文本和筛选条件，然后重试。',
+  'global.error.response.title': '无法理解搜索响应',
+  'global.error.response.body': '搜索服务返回了无法识别的响应，请重试。',
+  'global.error.generic.title': '搜索失败',
+  'global.error.generic.body': '请重试；如果问题仍然存在，请检查 Harness 日志。',
+  'global.openError.archived': '已归档的会话无法在此打开。',
+  'global.openError.unavailable': '该会话或消息已不可用。',
+  'global.openError.permission': '你没有权限打开该会话。',
+  'global.openError.timeout': '打开该结果用时过长，请重试。',
+  'global.openError.generic': '无法打开该结果，请重试。',
 }
   return { en, zh }
 })()
-const __m11 = (() => {
-  const { FindTrigger } = __m8;
-  const { createHostStore } = __m9;
-  const { en, zh } = __m10;
+const __m20 = (() => {
+  const { FindTrigger } = __m9;
+  const { resolveGlobalTarget } = __m11;
+  const { createGlobalSearchStore } = __m12;
+  const { GlobalSearchPanel } = __m16;
+  const { GlobalSearchIcon } = __m13;
+  const { createHostStore } = __m17;
+  const { createJumpStore } = __m18;
+  const { en, zh } = __m19;
 /**
  * Client entry for dsh-session-find.
  *
@@ -3159,8 +6949,17 @@ const NS = 'sessionFind'
 const FIND = { code: 'KeyF', modifiers: ['primary'] }
 const SHORTCUT_ID = 'sessionFind.find'
 const TRIGGER_ID = 'session-find'
+const GLOBAL_PANEL_ID = 'session-find-global'
+const GLOBAL_SHORTCUT_ID = 'sessionFind.searchAll'
+const GLOBAL_SHORTCUT_DEFAULTS = {
+  'desktop:macos': { code: 'KeyE', modifiers: ['primary', 'alt'] },
+  'desktop:windows': { code: 'KeyE', modifiers: ['primary', 'alt'] },
+  'desktop:linux': { code: 'KeyE', modifiers: ['primary', 'alt'] },
+  'web:macos': { code: 'KeyE', modifiers: ['primary', 'shift'] },
+  'web:windows': { code: 'KeyE', modifiers: ['primary', 'shift'] },
+}
 
-const inject = ['slots', 'locale', 'sessions']
+const inject = ['slots', 'locale', 'sessions', 'layout', 'uiWorkspace']
 
 /**
  * Register the localized copy, Session-header find bar, and fixed shortcut.
@@ -3169,6 +6968,12 @@ const inject = ['slots', 'locale', 'sessions']
 function apply(ctx) {
   const t = ctx.locale.bind(NS)
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'session-find: dictionaries')
+  const globalStore = createGlobalSearchStore()
+  const jumpStore = createJumpStore()
+  ctx.effect(() => () => {
+    globalStore.dispose()
+    jumpStore.clear()
+  }, 'session-find: global search state')
 
   const hosts = new Map()
   let nextMountOrder = 0
@@ -3218,80 +7023,144 @@ function apply(ctx) {
     }
     return session.loadOlder().catch(() => {})
   }
+  const loadThrough = (sessionId, seq) => {
+    const binding = ctx.sessions.binding(sessionId)
+    if (binding === undefined) return Promise.resolve()
+    const session = binding.session
+    if (typeof session.loadThrough !== 'function' || !Number.isFinite(seq)) return Promise.resolve()
+    return session.loadThrough(seq).catch(() => {})
+  }
+  const openResult = async ({ sessionId, seq, query, scopes, signal }) => {
+    const target = await resolveGlobalTarget({ sessionId, seq }, signal)
+    if (signal?.aborted === true) return
+    const jumpId = jumpStore.enqueue({
+      sessionId,
+      target,
+      query: query ?? globalStore.getSnapshot().resultQuery,
+      scopes: scopes ?? globalStore.getSnapshot().resultScopes,
+    })
+    if (signal?.aborted === true) {
+      jumpStore.complete(jumpId)
+      return
+    }
+    try {
+      ctx.uiWorkspace.openSession(sessionId)
+    } catch (error) {
+      jumpStore.complete(jumpId)
+      throw error
+    }
+  }
+
+  ctx.slots.inject('main', () => ctx.slots.register({
+    name: 'main',
+    key: GLOBAL_PANEL_ID,
+    locale: NS,
+    inject: () => ({ store: globalStore, openResult }),
+  }, GlobalSearchPanel))
+
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+    name: 'sidebar.panellist',
+    id: GLOBAL_PANEL_ID,
+    order: 5,
+    label: () => t('global.nav'),
+  }, GlobalSearchIcon))
 
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',
     id: TRIGGER_ID,
     order: 0,
     locale: NS,
-    inject: sessionId => ({ host: hostFor(sessionId), loadOlder }),
+    inject: sessionId => ({ host: hostFor(sessionId), loadOlder, loadThrough, jumpStore }),
   }, FindTrigger))
 
   ctx.inject(['shortcuts'], (scope) => {
-    const described = scope.shortcuts.describeBinding(FIND)
-    if (described.binding === null) return
     scope.effect(() => {
-      const disposeFixed = scope.shortcuts.registerFixed({
-        id: SHORTCUT_ID,
-        label: () => t('shortcut.find'),
-        keys: described.keys,
-        bindings: [FIND],
-        group: 'application',
-      })
-      const disposeInput = scope.shortcuts.observeFixedInput((input) => {
-        if (input.type !== 'keydown') return
-        const { gesture, context } = input
-        if (gesture.code !== FIND.code || gesture.repeat || gesture.composing || gesture.defaultPrevented) return
-        if (gesture.alt || gesture.shift) return
-        const primary = scope.shortcuts.platform === 'macos'
-          ? gesture.meta && !gesture.control
-          : gesture.control && !gesture.meta
-        if (!primary || context.modal !== null) return
+      const disposers = []
+      const described = scope.shortcuts.describeBinding(FIND)
+      if (described.binding !== null) {
+        const disposeFixed = scope.shortcuts.registerFixed({
+          id: SHORTCUT_ID,
+          label: () => t('shortcut.find'),
+          keys: described.keys,
+          bindings: [FIND],
+          group: 'application',
+        })
+        const disposeInput = scope.shortcuts.observeFixedInput((input) => {
+          if (input.type !== 'keydown') return
+          const { gesture, context } = input
+          if (gesture.code !== FIND.code || gesture.repeat || gesture.composing || gesture.defaultPrevented) return
+          if (gesture.alt || gesture.shift) return
+          const primary = scope.shortcuts.platform === 'macos'
+            ? gesture.meta && !gesture.control
+            : gesture.control && !gesture.meta
+          if (!primary || context.modal !== null) return
 
-        const target = context.target
-        if (target !== null && target.closest('.xterm, [data-code-preview]') !== null) return
+          const target = context.target
+          if (target !== null && target.closest('.xterm, [data-code-preview]') !== null) return
 
-        const panel = target?.closest('[data-dsh-session-find]') ?? null
-        if (panel !== null) {
-          const id = panel.getAttribute('data-dsh-session-find')
-          const host = id === null ? undefined : hosts.get(id)
-          if (host?.mounted === true) {
-            input.consume()
-            host.focus()
+          const panel = target?.closest('[data-dsh-session-find]') ?? null
+          if (panel !== null) {
+            const id = panel.getAttribute('data-dsh-session-find')
+            const host = id === null ? undefined : hosts.get(id)
+            if (host?.mounted === true) {
+              input.consume()
+              host.focus()
+            }
+            return
           }
-          return
-        }
 
-        const conversation = target?.closest('[data-conversation-session]') ?? null
-        let host
-        if (conversation !== null) {
-          const id = conversation.getAttribute('data-conversation-session')
-          host = id === null ? undefined : hosts.get(id)
-          if (host?.mounted !== true) return
-        } else {
-          const ownTrigger = target !== null ? target.closest('[data-dsh-session-find-trigger]') : null
-          if (ownTrigger !== null) {
-            const id = ownTrigger.getAttribute('data-dsh-session-find-session')
+          const conversation = target?.closest('[data-conversation-session]') ?? null
+          let host
+          if (conversation !== null) {
+            const id = conversation.getAttribute('data-conversation-session')
             host = id === null ? undefined : hosts.get(id)
             if (host?.mounted !== true) return
           } else {
-            if (scope.shortcuts.runtime === 'web') return
-            host = visibleHost()
+            const ownTrigger = target !== null ? target.closest('[data-dsh-session-find-trigger]') : null
+            if (ownTrigger !== null) {
+              const id = ownTrigger.getAttribute('data-dsh-session-find-session')
+              host = id === null ? undefined : hosts.get(id)
+              if (host?.mounted !== true) return
+            } else {
+              if (scope.shortcuts.runtime === 'web') return
+              host = visibleHost()
+            }
           }
-        }
-        if (host?.mounted !== true) return
-        input.consume()
-        host.open()
-      })
-      return () => {
-        disposeInput()
-        disposeFixed()
+          if (host?.mounted !== true) return
+          input.consume()
+          host.open()
+        })
+        disposers.push(disposeInput, disposeFixed)
       }
-    }, 'session-find: shortcut')
+      const disposeGlobal = scope.shortcuts.register({
+        id: GLOBAL_SHORTCUT_ID,
+        label: () => t('shortcut.global'),
+        aliases: ['global search', 'search all conversations', 'search sessions'],
+        defaults: GLOBAL_SHORTCUT_DEFAULTS,
+        regions: ['page', 'editable'],
+        modals: [],
+        resolve: () => {
+          const available = ctx.slots.entries('main')
+            .some(entry => entry.options.key === GLOBAL_PANEL_ID)
+          if (!available) return { status: 'blocked', reason: t('global.error.unavailable.title') }
+          return {
+            status: 'handled',
+            run: () => {
+              globalStore.requestFocus()
+              ctx.layout.selectPanel(GLOBAL_PANEL_ID)
+            },
+          }
+        },
+      })
+      disposers.push(disposeGlobal)
+      return () => {
+        for (const dispose of disposers.reverse()) dispose()
+      }
+    }, 'session-find: shortcuts')
   })
 }
   return { inject, apply }
 })()
-    return __m11
+    return __m20
   },
 })

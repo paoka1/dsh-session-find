@@ -2,23 +2,35 @@
 
 ## Goals
 
-`dsh-session-find` starts as a reliable, low-risk current-session find bar. The architecture keeps three concerns separate so later milestones can grow without rewriting the UI:
+`dsh-session-find` combines a reliable, low-risk current-session find bar with Host-backed global search. The architecture keeps the concerns separate so each half can evolve without rewriting Chat or duplicating DSH's storage:
 
 1. **What is searchable** — `extractSearchDocuments` turns product data into plain text documents.
 2. **How matching works** — `findMatches` and `findOccurrence` implement the query rules and result shape.
-3. **How results are shown and reached** — the Client plugin owns keyboard routing, React UI, and Chat navigation.
+3. **How current-conversation results are shown and reached** — the Client plugin owns keyboard routing, React UI, and Chat navigation.
+4. **How cross-conversation search is indexed and authorized** — the Host route delegates to DSH's Session Query and Workspace Registry, returning bounded metadata and snippets.
+5. **How a global result reaches its Chat node** — the Client resolves durable event identity to a Chat key, loads the needed history, and reuses the same reveal and scroll helpers as current-conversation find.
 
-The Host half remains empty in this release: there is no new search service. The browser owns matching and navigation, and asks DSH's existing Sessions service to load earlier history pages only when a query needs them.
+Current-conversation matching still runs in the browser and asks DSH's existing Sessions service for older history pages only when a query needs them. Global matching runs over DSH's persisted/live session-query corpus on the Host through its ranked full-text backend; recall is token/phrase-based rather than arbitrary substring matching. The browser receives only bounded result groups. The complete Host contract, limits, and privacy model are in [GLOBAL_SEARCH.md](GLOBAL_SEARCH.md).
 
 ## Package layout
 
 | File | Responsibility |
 | --- | --- |
-| `index.js` | Host plugin entry; no model-facing, storage, or service changes in this release. |
+| `index.js` | Host plugin entry; registers one authenticated exact search route and resolves Session Query/Workspace Registry per request. |
 | `cordis.patch.yml` | Inserts the `session-find` Host row into the profile composition. |
 | `client.js` | Generated `window.__ModuleLoader__.load` artifact. Do not edit. |
-| `src/client/index.js` | Registers the locale dictionaries, header utility, Ctrl/Cmd+F fixed action, and the older-history loader used by that utility. |
+| `src/host/search.js` | Plain-ESM search service over session-query facilities: visibility/workspace/archive filters, grouped paging, bounded matches, titles, and target metadata. |
+| `src/host/route.js` | Same-origin POST handler: owner check, method/content-type/size validation, cancellation, and public errors. |
+| `src/core/route.js` | Shared route path. |
+| `src/client/index.js` | Registers locale dictionaries, the header utility, global main/sidebar entries, the current-find fixed action, the rebindable global command, and both history loaders. |
 | `src/client/find-widget.js` | React trigger and portaled find panel; channel scope, history controls, and jump orchestration. |
+| `src/client/global-panel.js` | Dedicated global view: query, scopes, workspace/archive/session filters, grouped results, paging, and status states. |
+| `src/client/global-search-store.js` | External query/store state with debounce, cancellation, paging, filters, focus requests, and in-memory retention. |
+| `src/client/global-search-api.js` | Same-origin search/resolve requests and defensive response normalization. |
+| `src/client/global-target.js` | Maps Host event metadata to Chat node keys and local highlight occurrences. |
+| `src/client/global-sessions.js` | Pure projection of Session/Workspace snapshots for the eligible Session picker. |
+| `src/client/jump-store.js` | One pending result target bridge from the global view to the target Session helper. |
+| `src/client/global-icons.js`, `src/client/global-styles.js` | Token-only sidebar/main-view presentation. |
 | `src/client/host-store.js` | Per-Session open/focus state shared by the header entry and shortcut. |
 | `src/client/highlight.js` | CSS Custom Highlight rendering over visible Chat text. |
 | `src/client/reveal.js` | Chat row selection and native disclosure/fold expansion for navigation. |
@@ -26,9 +38,10 @@ The Host half remains empty in this release: there is no new search service. The
 | `src/client/selection.js` | Stable active-result resolution when the match list changes. |
 | `src/client/styles.js` | Token-only, `dsf-`-prefixed styles. |
 | `src/client/locales.js` | Runtime English and Simplified Chinese copy. |
-| `src/core/channels.js` | Searchable channel ids and the default message-text selection. |
+| `src/core/channels.js` | Searchable channel ids and the default message-text selection for current-conversation find. |
 | `src/core/search.js` | Pure matcher, snippet builder, and occurrence lookup. |
 | `src/core/documents.js` | Pure Chat snapshot to channel-aware searchable document extraction. |
+| `docs/GLOBAL_SEARCH.md` | v0.3 design, Host contract, privacy, and global-search limits. |
 
 `scripts/build-client.mjs` inlines the restricted ESM source subset into one browser bundle. The supported subset is intentionally small: React and relative imports, named exports, and no default exports or circular imports. Unsupported syntax fails the build instead of being emitted ambiguously. The generated artifact is checked in and verified by `npm run check`.
 
@@ -41,8 +54,14 @@ The Host half remains empty in this release: there is no new search service. The
 - the `sessionFind` locale namespace with `en` and `zh`;
 - one `session-find` entry in `conversation.session.header.utilities` with `order: 0`;
 - one fixed shortcut action, `sessionFind.find`, bound to the primary modifier plus `KeyF`.
+- a keyed `main` panel, `session-find-global`, with a matching `sidebar.panellist` icon entry at order 5;
+- one rebindable shortcut command, `sessionFind.searchAll`, returned by DSH's shortcut service and shown in its reference.
 
-The header utility is Session-scoped. Its slot `inject` face creates one `host-store` per Session and gives the component a stable store handle plus an older-history loader. The loader uses Chat's rendered Load earlier control when Chat is mounted; the Client plugin also declares the standard `sessions` service so the same loader can call `ctx.sessions.binding(sessionId).session.loadOlder()` when no Chat control is on screen. Both paths use existing Session transport rather than adding a new Host API. The shortcut observer uses the same stores.
+The Host entry registers one exact `/session-find/search` route through `ctx.webServer.register` with `auth: 'required'`. It uses `ctx.inject(['webServer'], ...)` so the Host plugin can remain active without a WebServer; Session Query and the Workspace Registry are read at request time. The route and the Host search service are described in [GLOBAL_SEARCH.md](GLOBAL_SEARCH.md).
+
+The Client plugin declares the standard `sessions`, `layout`, and `uiWorkspace` services plus `slots` and `locale`. The header utility is Session-scoped. Its slot `inject` face creates one `host-store` per Session and gives the component a stable store handle, an older-history loader, a `loadThrough` loader, and the pending-jump store. The current-find loader uses Chat's rendered Load earlier control when Chat is mounted; the Client plugin also declares the standard `sessions` service so the same loader can call `ctx.sessions.binding(sessionId).session.loadOlder()` when no Chat control is on screen. The global jump uses `session.loadThrough(seq)` to page the same Session history window to the target event. Both use existing Session transport rather than adding a new Host history-manipulation API.
+
+The global main panel's slot `inject` face supplies the external search store and an `openResult` function that posts the target Session/seq to the Host route, queues the resolved target in `jump-store`, and calls `uiWorkspace.openSession(sessionId)`. The sidebar entry uses the same panel id, so DSH's layout controller can select it and the panel list can label it through the plugin locale.
 
 ### Opening and focus
 
@@ -63,7 +82,7 @@ The widget polls its trigger's geometry while open. If the trigger leaves the re
 
 The header utility's standard Slot props include `useChat` and `useSession`. The component:
 
-1. selects the current Chat target snapshot with `useChat(snapshot => open ? snapshot : null)`, so Chat's streaming publications do not re-render the header for a closed panel;
+1. selects the current Chat target snapshot with `useChat(snapshot => (open || pendingJump !== null) ? snapshot : null)`, so Chat's streaming publications do not re-render the header for a closed panel, while a pending global-result target still activates and observes Chat;
 2. holds a channel selection (message text by default) and derives documents with `extractSearchDocuments(chat, channels)`. Extraction covers visible `user`/`steering` and assistant prose, plus selected assistant reasoning, tool-tree calls (names, raw arguments, result text, errors), and visible context, turn-trigger, and system-prompt nodes. Rows whose Chat node has `visibility: 'hidden'` are skipped; rows hidden only by presentation folds remain searchable and are revealed on navigation;
 3. derives matches with `findMatches(documents, query)`;
 4. observes `hasMore`, `firstSeq`, `historyLoadStatus`, and the Session's cold/loading state from `useSession`.
@@ -156,6 +175,18 @@ The visible occurrence is marked with the CSS Custom Highlight API, and the same
 
 Chat can override a programmatic jump while it still follows the tail, while its delayed reader sample is pending, or while a restored reading position or history anchor settles. After a successful jump the widget therefore starts a short hold (`pinMatchScroll`, up to 1.5 s) that re-aims on scroll events. The hold ignores input whose target is inside the find panel or its header trigger, so opening the result dropdown does not cancel it; genuine conversation input, a new jump, a query or match-option change, a scope change that drops the active match, panel close, or unmount releases it. Each jump carries a token; a newer jump, query or option change, scope change that drops the active match, panel close, or unmount invalidates an in-flight reveal so a stale completion cannot scroll or install a hold. Outside pointer, wheel, touch, or keyboard interaction during the asynchronous reveal also cancels that jump; find-panel actions continue through the normal query and navigation path. Manual navigation also cancels a pending 150 ms automatic first-match timer, so a fast Enter press or result click cannot be overwritten by the live jump.
 
+## Global search (v0.3)
+
+The Host entry registers an exact `POST /session-find/search` route with DSH authentication required. The handler admits only the `owner` principal, requires `application/json`, limits the request body to 128 KiB, and maps every failure to a public error code. Session Query and the Workspace Registry are read at request time, so the current-conversation find bar remains usable if the Host route cannot serve.
+
+`src/host/search.js` keeps the search logic independent of DSH imports. A page calls `listSessions` to derive the visible corpus, combines workspace membership with workspace/include/exclude/archive filters, requests up to 8 ranked Session groups from `searchSessions`, and calls `searchEvents` with limit 8 for each surviving Session. These are DSH's full-text methods: the query is passed as plain data (FTS syntax is inert) and the Host preserves the provider's token/phrase ranking instead of re-ranking in the browser. It reads titles in one batch with `readTitleSnapshots`. A bounded loop can consume at most three provider Session pages while filtered candidates are skipped. Full bodies never cross the route; the Client receives only event metadata and snippets. `action: "resolve"` reads one event with `readEvent` and returns turn/step/call-id metadata for navigation.
+
+The Client view is a keyed `main` panel with a matching sidebar entry. `global-search-store` owns query, scopes, filters, loaded groups, cursor, focus requests, and cancellation across main-panel unmounts. Query changes clear the page and debounce; scope/filter changes search immediately. Every request has an `AbortController` and a generation token. Continuation errors keep loaded groups; stale cursors become fresh-search errors. The panel's Session picker is projected from the standard `useSessions`/`useWorkspaces` hooks, while the Host remains authoritative for what is visible, archived, or in a Workspace.
+
+Opening a result is a two-step handshake. `openResult` posts the target Session/seq to `resolve`, queues the returned metadata in `jump-store`, and calls `uiWorkspace.openSession`. The target Session's find component sees the pending target, waits for the Session and any history load, calls `Session.loadThrough(seq)`, maps the event to a Chat node via `global-target` (message seq, assistant turn/step, Tool call id/path), and runs the same chat-row reveal, highlight, scroll, and short scroll-hold helpers used by current-conversation find. If it cannot map or reveal the target, it opens the regular find bar with the query and an unavailable notice. The target mapping never injects Chat DOM.
+
+The global view uses only `--dsw-alias-*` tokens under `dsf-global-*` classes. Its initial, loading, cancelled, empty, argument, permission, unavailable, cursor-expired, and generic failure states are explicit. Query text and results stay in browser memory; opening a result uses DSH's normal Session-history transport. The exact Host contract, limits, and privacy statement live in [GLOBAL_SEARCH.md](GLOBAL_SEARCH.md).
+
 ## Extension points
 
 ### Channels and future history loading
@@ -164,18 +195,17 @@ Chat can override a programmatic jump while it still follows the tail, while its
 - Keep the option toggles, the scope menu, and the pure `compileSearch`/`findMatches` pair aligned when new match modes are added.
 - A history-only loader that leaves Chat's reader follow untouched remains the open history item. It needs a public DSH API rather than a DOM workaround; until then the find bar uses Chat's Load earlier path and offers a per-query Stop/Continue opt-out.
 
-### Global search
+### Extending global search
 
-The empty Host entry is reserved for this milestone. The intended split is:
-
-- **Host**: a search service over persisted and live session logs, with pagination, channel filters, and session/workspace metadata. DSH exposes session-query services that make this feasible without duplicating storage.
-- **Client**: a sidebar search surface with query options, session/workspace filters, result groups, and result selection that opens the target Session.
-- **Shared UI logic**: reuse the pure matcher and snippet shapes from `src/core/search.js`.
-
-The current DOM highlight and in-session jump logic can be reused after a result opens its Session and loads the required history.
+- Add a scope to `src/host/search.js` only when Session Query indexes the underlying events and their surface can be bounded without scanning full logs. Update the Client scope labels and the Host event-filter map together.
+- New match modes that cannot be expressed through Session Query should be an explicit, bounded scan feature rather than a client-side post-filter over already-truncated pages.
+- Extend `src/client/global-target.js` whenever a new searchable event type needs a Chat mapping, and add a synthetic-target test for the row it should reveal.
+- Keep `src/client/global-search-api.js` normalization strict: a malformed group, cursor, or target must become a local error state rather than reaching React render paths.
+- Host access expansion must remain explicit. The route currently admits only the owner; a future non-owner policy needs a per-Session access decision and tests before any data is returned.
 
 ## Testing strategy
 
-- Node tests cover matching, option combinations (case, whole word, regex), Unicode offsets, snippets, literal escaping, error handling, channel extraction for reasoning, tools, and visible context, unique channel match ids, active-result selection, safe-band scroll geometry, the header face's older-history loader, and the generated bundle's registration and shortcut routing with a lightweight Context harness. Fold reveal uses Chat's live DOM markers and is not covered by a DOM-emulation test.
+- Node tests cover current-conversation matching, option combinations (case, whole word, regex), Unicode offsets, snippets, literal escaping, error handling, channel extraction for reasoning, tools, and visible context, unique channel match ids, active-result selection, safe-band scroll geometry, the header face's older-history loader, and the generated bundle's registration and shortcut routing with a lightweight Context harness. Fold reveal uses Chat's live DOM markers and is not covered by a DOM-emulation test.
+- Global-search Node tests cover Host paging/ranking/filtering/visibility/archive/cancellation/unavailable Sessions, route authentication and validation, response normalization, query store cancellation/debounce/paging/retry/repeated cursors and view-memory, target mapping for user/context/turn-trigger/assistant/nested Tool events, Session-picker projection, pending-jump replacement, and the cancelled-open guard.
 - `npm run check` verifies that `client.js` is in sync and both runtime entries parse.
-- Browser visual and interaction checks are manual while the plugin is consumed through a live DSH page. Verify light and dark themes, English and Chinese locales, the scope menu and no-scope prompt, channel badges, folded reveal, Stop/Continue history behavior, header hover/focus, keyboard navigation, code-preview handoff, scroll/highlight behavior, and match navigation while Chat is following, restoring, or loading history.
+- Browser visual and interaction checks are manual while the plugin is consumed through a live DSH page. Verify light and dark themes, English and Chinese locales, the scope menu and no-scope prompt, channel badges, folded reveal, Stop/Continue history behavior, header hover/focus, keyboard navigation, code-preview handoff, scroll/highlight behavior, match navigation while Chat is following/restoring/loading history, the global view's filter/load-more/error states, and global-result landing in Chat. Those checks are not performed by the Node suite.
